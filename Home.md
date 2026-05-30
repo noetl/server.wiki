@@ -1,1 +1,122 @@
-Welcome to the server wiki!
+# noetl-server
+
+The async Rust **control plane** for distributed NoETL orchestration.  Axum + sqlx + PostgreSQL + NATS JetStream.
+
+## What this crate is
+
+The Rust port of the NoETL control plane (the Python implementation lives in [noetl/noetl][noetl] under `noetl/server/`).  Both implement the same external contract — same HTTP routes, same event-log table layout, same NATS subjects — so a deployment can flip between them.
+
+`noetl-server` is responsible for:
+
+- **Workflow orchestration** — execute playbooks; derive workflow state by replaying events.
+- **Catalog management** — register + retrieve playbooks, tools, resources.
+- **Credential management** — encrypted credential storage at rest; decryption on resolve.
+- **Event processing** — ingest worker events; emit command notifications to NATS.
+- **Execution management** — track + manage playbook executions.
+
+Its primary consumers:
+
+- The [Rust noetl-worker][worker] pulls commands via NATS, fetches command details via the server's HTTP API, and emits events back to the server.
+- The [Python orchestrator][noetl] (when running side-by-side during migration) operates on the same event log + NATS subjects.
+- [noetl/gateway][gateway] forwards external requests to this server's HTTP API.
+
+## Architecture
+
+Event-sourced.  All state derives from events stored in PostgreSQL:
+
+```
+worker / CLI                  noetl-server                 PostgreSQL
+    │                              │                            │
+    ├── POST /api/events ──────────┤                            │
+    │                              ├── INSERT into noetl.event ─►
+    │                              │                            │
+    │                              ├── orchestrator evaluates ──┤
+    │                              │                            │
+    │                              ├── INSERT noetl.command ────►
+    │                              │                            │
+NATS JetStream ◄──────────────────┘                            │
+    │                                                            │
+    └── notification ──────────────► worker claims               │
+                                          │                      │
+                                          ├── GET /api/commands/<id> ◄─┘
+```
+
+## Module layout
+
+| Module | Purpose |
+|---|---|
+| [`config`][src-config] | Environment + DB + NATS configuration. |
+| [`db`][src-db] | sqlx pool + models (`noetl.event` + `noetl.command` + `noetl.execution` tables). |
+| [`error`][src-error] | Custom error enum with Axum `IntoResponse` integration. |
+| [`handlers::events`][src-events] | `POST /api/events` — ingests worker events; appends to event log; emits notifications via NATS. |
+| [`handlers::commands`][src-commands] | `GET /api/commands/<id>` — returns full command details to a claiming worker. |
+| [`handlers::catalog`][src-catalog] | Playbook / tool / resource catalog routes. |
+| [`handlers::credentials`][src-creds] | Encrypted credential CRUD; integrates with [`crypto`][src-crypto]. |
+| [`handlers::executions`][src-execs] | Execution tracking; replays events to project state. |
+| [`handlers::variables`][src-vars] | `GET/POST /api/vars/<execution_id>/<name>` — per-execution variable storage. |
+| [`handlers::keychain`][src-keychain] | Keychain integration for credential aliases. |
+| [`handlers::runtime`][src-runtime] | Runtime capability metadata (`/api/runtime/...`). |
+| [`handlers::dashboard`][src-dash] | Dashboard / health / system info. |
+| [`engine::commands`][src-eng-cmd] | Command generation from events. |
+| [`engine::evaluator`][src-eng-eval] | Case / when / then evaluation (server-side). |
+| [`engine::orchestrator`][src-eng-orch] | Drives execution forward in response to events. |
+| [`engine::state`][src-eng-state] | Event-log projection helpers. |
+| [`nats`][src-nats] | JetStream publisher for command notifications. |
+| [`playbook`][src-playbook] | Playbook parser + types. |
+| [`crypto`][src-crypto] | Credential encryption at rest. |
+
+## Pages
+
+- **[Event envelope](https://github.com/noetl/server/wiki/event-envelope)** — wire format for `POST /api/events`; the four-shape divergence currently in flight (server `EventRequest` ↔ Python `EventEmitRequest` ↔ worker `WorkerEvent` ↔ executor `ExecutorEvent`); reconciliation tracked on [noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30).
+- **[Event-sourced execution](https://github.com/noetl/server/wiki/event-sourced-execution)** — how events drive state and produce command notifications.
+- **[API surface](https://github.com/noetl/server/wiki/api-surface)** — full HTTP route inventory (`/api/events`, `/api/commands`, `/api/catalog`, `/api/credentials`, `/api/executions`, `/api/vars`, `/api/keychain`, `/api/runtime`).
+
+## Relationship to the Python control plane
+
+Both implementations exist concurrently.  Python lives in [noetl/noetl][noetl-server-path]; Rust is this crate.  Migration plan:
+
+1. **Today**: Python serves prod; Rust serves dev / local-kind validation.
+2. **R-1.3 → R-2**: feature-parity sweep; same event-log table, same NATS subjects, same external API.
+3. **Eventually**: deprecate the Python path once Rust has parity + sufficient cluster runtime.
+
+The migration cadence is driven by the broader [Appendix H roadmap](https://noetl.dev/docs/architecture/noetl_global_hybrid_cloud_grid_distributed_architecture_blueprint#h-rust-migration-path-and-unified-executor-roadmap).
+
+## Distribution channels
+
+- **Crates.io**: [`noetl-server`][crate]
+- **Container image**: GHCR/GCR (recommended primary runtime channel)
+- **Cloud Build**: for image builds + GKE deploy
+
+## Related
+
+- [noetl/cli wiki — executor-crate-architecture](https://github.com/noetl/cli/wiki/executor-crate-architecture) — shared execution core both CLI + worker depend on.
+- [noetl/worker wiki](https://github.com/noetl/worker/wiki) — NATS pull consumer that emits events here.
+- [noetl/tools wiki](https://github.com/noetl/tools/wiki) — tool registry both worker + CLI dispatch through.
+- [noetl/noetl wiki](https://github.com/noetl/noetl/wiki) — Python implementation (twin of this crate during migration).
+- [noetl/ops wiki](https://github.com/noetl/ops/wiki) — Helm + manifests for deploying this server.
+- [§ H — Rust migration roadmap](https://noetl.dev/docs/architecture/noetl_global_hybrid_cloud_grid_distributed_architecture_blueprint#h-rust-migration-path-and-unified-executor-roadmap)
+
+[noetl]: https://github.com/noetl/noetl
+[noetl-server-path]: https://github.com/noetl/noetl/tree/main/noetl/server
+[worker]: https://github.com/noetl/worker
+[gateway]: https://github.com/noetl/gateway
+[crate]: https://crates.io/crates/noetl-server
+[src-config]: https://github.com/noetl/server/tree/main/src/config
+[src-db]: https://github.com/noetl/server/tree/main/src/db
+[src-error]: https://github.com/noetl/server/blob/main/src/error.rs
+[src-events]: https://github.com/noetl/server/blob/main/src/handlers/events.rs
+[src-commands]: https://github.com/noetl/server/blob/main/src/handlers/mod.rs
+[src-catalog]: https://github.com/noetl/server/blob/main/src/handlers/catalog.rs
+[src-creds]: https://github.com/noetl/server/blob/main/src/handlers/credentials.rs
+[src-execs]: https://github.com/noetl/server/blob/main/src/handlers/executions.rs
+[src-vars]: https://github.com/noetl/server/blob/main/src/handlers/variables.rs
+[src-keychain]: https://github.com/noetl/server/blob/main/src/handlers/keychain.rs
+[src-runtime]: https://github.com/noetl/server/blob/main/src/handlers/runtime.rs
+[src-dash]: https://github.com/noetl/server/blob/main/src/handlers/dashboard.rs
+[src-eng-cmd]: https://github.com/noetl/server/blob/main/src/engine/commands.rs
+[src-eng-eval]: https://github.com/noetl/server/blob/main/src/engine/evaluator.rs
+[src-eng-orch]: https://github.com/noetl/server/blob/main/src/engine/orchestrator.rs
+[src-eng-state]: https://github.com/noetl/server/blob/main/src/engine/state.rs
+[src-nats]: https://github.com/noetl/server/tree/main/src/nats
+[src-playbook]: https://github.com/noetl/server/tree/main/src/playbook
+[src-crypto]: https://github.com/noetl/server/tree/main/src/crypto
