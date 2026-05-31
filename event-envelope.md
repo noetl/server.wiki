@@ -45,7 +45,20 @@ Tracked on [noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30) — Ap
 | **EE-4** | noetl/noetl (Python) | ✅ merged ([#639](https://github.com/noetl/noetl/pull/639)) — Python `EventEmitRequest` aliases + `worker_id` top-level field + `EventType: Literal[...]` → `str` (the Literal was already out of sync with the dot-notation event types used throughout production Python code) |
 | **EE-3** | noetl/worker | ✅ merged ([#11](https://github.com/noetl/worker/pull/11)) — noetl-worker 3.0.0: `WorkerEvent` replaced with `ExecutorEvent` re-export from `noetl_executor::events`; `EventEmitter` stamps `worker_id` + `created_at` at the source per `observability.md` Principle 4 |
 
-✅ **Series complete.**  All four producers / consumers now emit + accept the same wire format on `/api/events`.
+✅ **Series complete + validated end-to-end** (kind-noetl, 2026-05-31).  All four producers / consumers now emit + accept the same wire format on `/api/events`.
+
+### EE-4 finalisation post-merge
+
+EE-4 ([noetl/noetl#639](https://github.com/noetl/noetl/pull/639)) added `EventEmitRequest` with `validation_alias=AliasChoices(...)` declarations but the schema lived in dead code — the actually-mounted `/api/events` endpoint at `core/events.py::handle_event` used the legacy `EventRequest` model with no aliases.  Surfaced during the noetl-worker (Rust) kind-validation pass: the EE-3 wire shape (`event_type`, `context`, `execution_id: i64`) failed Pydantic validation at the live endpoint.
+
+[noetl/noetl#641](https://github.com/noetl/noetl/pull/641) (noetl 4.0.0) closes the gap by adding the same `validation_alias` declarations to `core/models.py::EventRequest`:
+
+- `name` ← `event_type`
+- `step` ← `node_name`
+- `payload` ← `context`
+- `execution_id` accepts JSON integer OR string (mode='before' coercion)
+
+After this fix the EE umbrella's wire-shape promise truly holds — every producer's events land cleanly in `noetl.event` with the EE-3 fields populated.  Kind validation summary on [noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30#issuecomment-4587144847).
 
 ## Cross-stack envelope state after EE-1 + EE-2 + EE-3 + EE-4
 
