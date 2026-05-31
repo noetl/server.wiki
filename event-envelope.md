@@ -43,20 +43,20 @@ Tracked on [noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30) — Ap
 | **EE-1** | noetl/cli | ✅ merged ([#37](https://github.com/noetl/cli/pull/37)) — executor 0.3.1 enriches `ExecutorEvent` with optional `event_id` / `worker_id` / `meta` + `payload` serde alias |
 | **EE-2** | noetl/server | ✅ merged ([#6](https://github.com/noetl/server/pull/6)) — this server's `EventRequest` rename + new optional fields (noetl-server 2.0.0; pipeline-fix #7 published 2.0.1) |
 | **EE-4** | noetl/noetl (Python) | ✅ merged ([#639](https://github.com/noetl/noetl/pull/639)) — Python `EventEmitRequest` aliases + `worker_id` top-level field + `EventType: Literal[...]` → `str` (the Literal was already out of sync with the dot-notation event types used throughout production Python code) |
-| **EE-3** | noetl/worker | ⏳ last — replace `WorkerEvent` with `ExecutorEvent` re-export; sends new wire shape |
+| **EE-3** | noetl/worker | ✅ merged ([#11](https://github.com/noetl/worker/pull/11)) — noetl-worker 3.0.0: `WorkerEvent` replaced with `ExecutorEvent` re-export from `noetl_executor::events`; `EventEmitter` stamps `worker_id` + `created_at` at the source per `observability.md` Principle 4 |
 
-Both servers (Rust + Python) accept the new wire format **and** the legacy shape via aliases.  Worker switch (EE-3) is therefore safe to land any time — partial rollouts don't break event ingestion in either direction.
+✅ **Series complete.**  All four producers / consumers now emit + accept the same wire format on `/api/events`.
 
-## Cross-stack envelope state after EE-1 + EE-2 + EE-4
+## Cross-stack envelope state after EE-1 + EE-2 + EE-3 + EE-4
 
 | Source | `event_type` field | `step` / `node_name` field | `context` / `payload` field | `worker_id` field | `event_id` field |
 |---|---|---|---|---|---|
 | noetl-executor 0.3.1 | `event_type` | `step` | `context` (alias: `payload`) | optional `worker_id` | optional `i64` |
 | noetl-server (Rust) v2.0.1+ | `event_type` (alias: `name`) | `step` | `payload` (alias: `context`) | optional `worker_id` | optional `String` |
 | Python `EventEmitRequest` (v3.0.0+) | `event_type` (alias: `name`) | `node_name` (alias: `step`) | `context` (alias: `payload`) | optional `worker_id` | optional `String` |
-| noetl-worker 2.1.0 (pre-EE-3) | `event_type` | `node_name` | `payload` | (in `meta`) | (server-generated) |
+| noetl-worker v3.0.0+ | `event_type` | `step` | `context` | top-level `worker_id` | `None` (server `gen_snowflake()` default fires; app-side generation follow-up) |
 
-All four shapes accept the same wire format.  The worker today still sends its current shape; both servers handle it.
+All four shapes accept the same wire format on input AND emit it on output.  The dual-direction alignment lets workers / executors / projectors switch implementations without breaking event ingestion.
 
 ## Why ExecutorEvent's shape was the target
 
