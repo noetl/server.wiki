@@ -70,6 +70,7 @@ NATS JetStream ◄──────────────────┘     
 - **[Event envelope](https://github.com/noetl/server/wiki/event-envelope)** — wire format for `POST /api/events`; the four-shape divergence currently in flight (server `EventRequest` ↔ Python `EventEmitRequest` ↔ worker `WorkerEvent` ↔ executor `ExecutorEvent`); reconciliation tracked on [noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30).
 - **[Event-sourced execution](https://github.com/noetl/server/wiki/event-sourced-execution)** — how events drive state and produce command notifications.
 - **[API surface](https://github.com/noetl/server/wiki/api-surface)** — full HTTP route inventory (`/api/events`, `/api/commands`, `/api/catalog`, `/api/credentials`, `/api/executions`, `/api/vars`, `/api/keychain`, `/api/runtime`).
+- **[Runtime shape (compiled + plug-in ring)](https://github.com/noetl/server/wiki/runtime-shape)** — **proposed.** The four-binary crate layout (`server` / `publisher` / `projector` / `system_pool`), the compiled-core vs WASM-plug-in split, the system worker pool, and the sequencing for the full Python → Rust migration. Tracked under [noetl/ai-meta#45](https://github.com/noetl/ai-meta/issues/45) + [noetl/ai-meta#46](https://github.com/noetl/ai-meta/issues/46).
 
 ## Relationship to the Python control plane
 

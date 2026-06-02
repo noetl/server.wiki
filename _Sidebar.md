@@ -7,6 +7,7 @@
 - [Event envelope](event-envelope)
 - [Event-sourced execution](event-sourced-execution)
 - [API surface](api-surface)
+- [Runtime shape (compiled + plug-in ring)](runtime-shape)
 
 ### Related repos
 
