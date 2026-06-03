@@ -86,13 +86,23 @@ Route inventory (parity with the Python `noetl.server`):
 | GET | `/api/worker/pools` | List worker pool runtime registrations |
 | ... | ... | (see Python `noetl.server.api` for the full list) |
 
-**Implementation status (Phase A of noetl/ai-meta#49):** the
-inventory above is the parity target.  Currently wired in Rust:
-everything except `/api/catalog/{path}/ui_schema` (the YAML
-inference helper port — tracked as noetl/server#18).  `/api/runtimes`
-(a no-filter list of all runtime registrations) was a Rust-only
-extension and is removed in noetl/server#19 until the Python
-backport lands.
+**Implementation status (Phase A of noetl/ai-meta#49 — closed
+2026-06-03):** every read endpoint in the inventory above is now
+wired in Rust and reports byte-identical JSON to the Python
+`noetl-server` via the parity harness at
+`noetl/ops:automation/development/validate-server-parity.sh`
+(modulo normalised ephemeral fields like `generated_at` /
+`created_at`).  Notable design calls flushed during Phase A:
+- `/api/catalog/{path}/ui_schema` ships in v2.2.0 — the YAML
+  inference helper lives in `src/services/ui_schema.rs` and the
+  route is mounted as `/api/catalog/{*tail}` (axum's equivalent
+  of FastAPI's `{path:path}` for slash-bearing paths).
+- `/api/runtimes` (a no-filter list of all runtime registrations)
+  was a Rust-only extension and is removed in v2.1.6 until the
+  Python backport lands.
+
+Phases B (worker write boundary), D (orchestrator engine port),
+E (SSE), and F (sharding cutover) remain.
 
 **What's the auth+RBAC layer?**  In the plug-in design, the
 server's per-route auth middleware delegates to the
