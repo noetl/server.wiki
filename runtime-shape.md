@@ -83,7 +83,16 @@ Route inventory (parity with the Python `noetl.server`):
 | GET | `/api/events/{id}/result` | Fetch a stored result |
 | POST | `/api/credentials/...` | Credential CRUD |
 | GET | `/api/runtime/contract` | The runtime contract the gateway and SPA depend on |
+| GET | `/api/worker/pools` | List worker pool runtime registrations |
 | ... | ... | (see Python `noetl.server.api` for the full list) |
+
+**Implementation status (Phase A of noetl/ai-meta#49):** the
+inventory above is the parity target.  Currently wired in Rust:
+everything except `/api/catalog/{path}/ui_schema` (the YAML
+inference helper port — tracked as noetl/server#18).  `/api/runtimes`
+(a no-filter list of all runtime registrations) was a Rust-only
+extension and is removed in noetl/server#19 until the Python
+backport lands.
 
 **What's the auth+RBAC layer?**  In the plug-in design, the
 server's per-route auth middleware delegates to the
