@@ -2,11 +2,11 @@
 
 The wire format for `POST /api/events` — what workers (and CLI in distributed mode) send to ingest events into the event log.
 
-## Current shape (noetl-server v2.0.1+, after R-1.2 PR-EE-2)
+## Current shape (noetl-server v2.9.0+, after the noetl-events crate adoption)
 
 ```rust
 pub struct EventRequest {
-    pub execution_id: String,
+    pub execution_id: String,        // i64 on the wire is a String (browser JSON-number precision)
     pub step: String,
     #[serde(alias = "name")]
     pub event_type: String,
@@ -14,17 +14,18 @@ pub struct EventRequest {
     pub payload: serde_json::Value,
     pub meta: Option<serde_json::Value>,
     pub worker_id: Option<String>,
-    pub result_kind: String,        // "data" | "ref" | "refs"
-    pub result_uri: Option<String>,
-    pub event_ids: Option<Vec<i64>>,
-    pub actionable: bool,
-    pub informative: bool,
-    // R-1.2 PR-EE-2 additions:
-    pub event_id: Option<String>,       // app-side snowflake per observability.md Principle 3
-    pub status: Option<String>,         // STARTED / RUNNING / COMPLETED / FAILED
-    pub created_at: Option<DateTime<Utc>>,  // wall-clock at emit time
+    pub result_kind: String,         // "data" | "ref" | "refs"  (server-only)
+    pub result_uri: Option<String>,  // server-only
+    pub event_ids: Option<Vec<i64>>, // server-only
+    pub actionable: bool,            // server-only — orchestrator dispatch gate
+    pub informative: bool,           // server-only — log-only persistence gate
+    pub event_id: Option<String>,    // app-side snowflake per observability.md Principle 3
+    pub status: Option<String>,      // STARTED / RUNNING / COMPLETED / FAILED
+    pub created_at: Option<DateTime<Utc>>,
 }
 ```
+
+Since **noetl-server v2.9.0** (PR [noetl/server#38](https://github.com/noetl/server/pull/38)), the SHARED SUBSET of `EventRequest` is anchored to the canonical [`noetl_events::ExecutorEvent`](https://docs.rs/noetl-events/0.1.0/noetl_events/struct.ExecutorEvent.html) envelope via direct `noetl-events = "0.1"` dep + bidirectional conversion impls.  See [the noetl-events crate adoption section](#noetl-events-crate-adoption-ee-4-follow-up-noetlai-meta49) below for the design call and the four wire-compat tests that guard the boundary.
 
 Three layered serde aliases keep pre-EE clients working without changes:
 
@@ -32,7 +33,7 @@ Three layered serde aliases keep pre-EE clients working without changes:
 - `context` → `payload` (executor producers send `context`; server stores as `payload`)
 - Pre-EE clients that omit `event_id` / `status` / `created_at` fall back to server-side defaults (DB snowflake / name-derivation / `Utc::now()`).
 
-Mirrors the [Python `EventEmitRequest`](https://github.com/noetl/noetl/blob/main/noetl/server/api/broker/schema.py) shape after EE-4 — both servers accept the same wire format.
+Mirrors the [Python `EventEmitRequest`](https://github.com/noetl/noetl/blob/main/noetl/server/api/broker/schema.py) shape — both servers accept the same wire format.
 
 ## Cross-stack reconciliation — progress
 
@@ -60,12 +61,68 @@ EE-4 ([noetl/noetl#639](https://github.com/noetl/noetl/pull/639)) added `EventEm
 
 After this fix the EE umbrella's wire-shape promise truly holds — every producer's events land cleanly in `noetl.event` with the EE-3 fields populated.  Kind validation summary on [noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30#issuecomment-4587144847).
 
-## Cross-stack envelope state after EE-1 + EE-2 + EE-3 + EE-4
+## noetl-events crate adoption (EE-4 follow-up, noetl/ai-meta#49)
+
+After the historical EE-1..EE-4 series above landed, the wire-format envelope still lived in **two places**: `noetl-executor::events::ExecutorEvent` (the producer-side source) and noetl-server's hand-aligned `EventRequest` (the consumer-side mirror, kept in sync by code review).  When the Rust server started **producing** events itself (Phase D R2 orchestrator wiring, [noetl/server#31](https://github.com/noetl/server/pull/31)), the duplicated shape became actively maintenance-heavy.
+
+The follow-up tracked under [noetl/ai-meta#49](https://github.com/noetl/ai-meta/issues/49) extracted the envelope into a dedicated `noetl-events` crate:
+
+| Round | PR                                                           | What                                                                                                                                                                                                                                                            |
+| :--   | :--                                                          | :--                                                                                                                                                                                                                                                             |
+| 1     | [noetl/cli#49](https://github.com/noetl/cli/pull/49)         | Carve `ExecutorEvent` + `EventSink` + `EventEmitter` + `NoopSink` out of `noetl-executor::events` into the dedicated `noetl-events` workspace crate.  `noetl-executor::events` becomes a 1-line re-export so existing call sites compile unchanged.                |
+| 2     | [noetl/cli#50](https://github.com/noetl/cli/pull/50)         | Crates.io publish prep + actual publish: `noetl-events 0.1.0` first release, `noetl-executor` bumped to `0.4.0`.                                                                                                                                                  |
+| 3     | [noetl/server#38](https://github.com/noetl/server/pull/38)   | This server takes a direct `noetl-events = "0.1"` dep + adds `From<ExecutorEvent> for EventRequest` + `TryFrom<&EventRequest> for ExecutorEvent` impls so the shared subset is anchored to the canonical envelope.  Server bumps to v2.9.0.                       |
+
+### Why the two types stay distinct (not a literal struct swap)
+
+`EventRequest` carries a strictly larger field set than the canonical envelope.  Five of those fields are legitimately server-only:
+
+| Field             | Why server-only                                                                                              |
+| :--               | :--                                                                                                          |
+| `result_kind`     | Drives the constraint-compliant `{status, reference}` / `{status, context}` result shape ([noetl/server#29](https://github.com/noetl/server/issues/29)). |
+| `result_uri`      | Same: required when `result_kind` is `"ref"`.                                                                |
+| `event_ids`       | Same: required when `result_kind` is `"refs"`.                                                               |
+| `actionable`      | Controls whether the orchestrator dispatches commands on this event.                                         |
+| `informative`     | Controls whether the event is log-only.                                                                      |
+
+Wire format also differs in two places: `EventRequest` encodes `execution_id` and `event_id` as `String` (browser JSON-number precision concession for the dashboard); `ExecutorEvent` uses `i64` for both.
+
+So PR 3 didn't replace `EventRequest` with `ExecutorEvent`.  Instead, the **shared subset** (`execution_id`, `step`, `event_type`, `payload`/`context`, `meta`, `worker_id`, `event_id`, `status`, `created_at`) is now anchored to `noetl_events::ExecutorEvent` via the conversion impls.  Future changes to either type that break compat fail at the wire-compat tests below instead of being caught in a kind-validation cycle.
+
+### Wire-compat guard
+
+Four tests in `src/handlers/events.rs` pin the round-trip semantics:
+
+- `ee4_executor_event_converts_into_event_request` — canonical envelope projects into `EventRequest` with server-only fields taking handler defaults.
+- `ee4_event_request_converts_into_executor_event` — full-fidelity round-trip back to the envelope.
+- `ee4_try_from_event_request_fills_defaults_for_missing_status_and_created_at` — when producers omit `status` / `created_at`, the conversion applies the same fallbacks the live handler uses (`event_status_from_name`, `Utc::now()`).
+- `ee4_try_from_event_request_rejects_non_numeric_execution_id` — the wire shape is "stringified i64"; anything else surfaces as an error instead of silently dropping the event into the log with `execution_id=0`.
+
+### Conversion impls
+
+```rust
+impl From<noetl_events::ExecutorEvent> for EventRequest {
+    // i64 → String for execution_id / event_id; server-only fields take
+    // the same defaults the handler uses when a producer omits them.
+}
+
+impl TryFrom<&EventRequest> for noetl_events::ExecutorEvent {
+    type Error = anyhow::Error;
+    // String → i64 parse can fail (returns 400-equivalent error);
+    // missing status / created_at fall back to event_status_from_name /
+    // Utc::now() respectively.
+}
+```
+
+The conversions are **infrastructure** — no current call site in the live `POST /api/events` / `POST /api/events/batch` handlers consumes them; they're there so follow-up callers can thread the canonical envelope through downstream code without re-deriving the conversion at each site.
+
+## Cross-stack envelope state after EE-1 + EE-2 + EE-3 + EE-4 (+ noetl-events crate adoption)
 
 | Source | `event_type` field | `step` / `node_name` field | `context` / `payload` field | `worker_id` field | `event_id` field |
 |---|---|---|---|---|---|
-| noetl-executor 0.3.1 | `event_type` | `step` | `context` (alias: `payload`) | optional `worker_id` | optional `i64` |
-| noetl-server (Rust) v2.0.1+ | `event_type` (alias: `name`) | `step` | `payload` (alias: `context`) | optional `worker_id` | optional `String` |
+| [`noetl-events::ExecutorEvent`](https://docs.rs/noetl-events/0.1.0/noetl_events/struct.ExecutorEvent.html) (canonical, since 2026-06) | `event_type` | `step` | `context` (alias: `payload`) | optional `worker_id` | optional `i64` |
+| noetl-executor `0.4.0+` (re-exports from `noetl-events`) | `event_type` | `step` | `context` (alias: `payload`) | optional `worker_id` | optional `i64` |
+| noetl-server (Rust) v2.9.0+ (`EventRequest` + From/TryFrom impls anchored to `noetl-events`) | `event_type` (alias: `name`) | `step` | `payload` (alias: `context`) | optional `worker_id` | optional `String` |
 | Python `EventEmitRequest` (v3.0.0+) | `event_type` (alias: `name`) | `node_name` (alias: `step`) | `context` (alias: `payload`) | optional `worker_id` | optional `String` |
 | noetl-worker v3.0.0+ | `event_type` | `step` | `context` | top-level `worker_id` | `None` (server `gen_snowflake()` default fires; app-side generation follow-up) |
 
@@ -86,11 +143,14 @@ EE-4 loosened `EventType` to `str`; semantic validation now lives at the call si
 
 ## See also
 
-- [Rust noetl-server `handlers::events`](https://github.com/noetl/server/blob/main/src/handlers/events.rs)
-- [Python `EventEmitRequest`](https://github.com/noetl/noetl/blob/main/noetl/server/api/broker/schema.py)
-- [noetl-worker `WorkerEvent`](https://github.com/noetl/worker/blob/main/src/client/control_plane.rs)
-- [noetl-executor `ExecutorEvent`](https://docs.rs/noetl-executor/0.3.1/noetl_executor/events/struct.ExecutorEvent.html)
-- [executor-crate-architecture (cli wiki)][cli-wiki]
-- [Appendix H umbrella — noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30)
+- [Rust noetl-server `handlers::events`](https://github.com/noetl/server/blob/main/src/handlers/events.rs) — `EventRequest` + the `From` / `TryFrom` impls anchoring to `noetl-events`.
+- [Python `EventEmitRequest`](https://github.com/noetl/noetl/blob/main/noetl/server/api/broker/schema.py).
+- [noetl-worker `WorkerEvent`](https://github.com/noetl/worker/blob/main/src/client/control_plane.rs).
+- [`noetl-events` crate (cli wiki)][events-wiki] — canonical envelope home, public API, re-export contract, release history.
+- [`executor-crate-architecture` (cli wiki)][cli-wiki] — workspace shape; the executor's `events` module is a 1-line re-export of `noetl-events` since 0.4.0.
+- [`noetl-events` on crates.io](https://crates.io/crates/noetl-events) — published as `0.1.0` on 2026-06-05.
+- [Appendix H umbrella — noetl/ai-meta#30](https://github.com/noetl/ai-meta/issues/30) — historical EE-1..EE-4 reconciliation.
+- [Rust server FastAPI parity port — noetl/ai-meta#49](https://github.com/noetl/ai-meta/issues/49) — umbrella for the `noetl-events` crate extraction work.
 
 [cli-wiki]: https://github.com/noetl/cli/wiki/executor-crate-architecture
+[events-wiki]: https://github.com/noetl/cli/wiki/noetl-events
