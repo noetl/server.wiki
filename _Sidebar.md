@@ -9,6 +9,10 @@
 - [API surface](api-surface)
 - [Runtime shape (compiled + plug-in ring)](runtime-shape)
 
+### Design
+
+- [Sharding design (Phase F)](sharding-design)
+
 ### Related repos
 
 - [noetl/cli wiki](https://github.com/noetl/cli/wiki)

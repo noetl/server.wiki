@@ -71,6 +71,7 @@ NATS JetStream ◄──────────────────┘     
 - **[Event-sourced execution](https://github.com/noetl/server/wiki/event-sourced-execution)** — how events drive state and produce command notifications.
 - **[API surface](https://github.com/noetl/server/wiki/api-surface)** — full HTTP route inventory (`/api/events`, `/api/commands`, `/api/catalog`, `/api/credentials`, `/api/executions`, `/api/vars`, `/api/keychain`, `/api/runtime`).
 - **[Runtime shape (compiled + plug-in ring)](https://github.com/noetl/server/wiki/runtime-shape)** — **proposed.** The four-binary crate layout (`server` / `publisher` / `projector` / `system_pool`), the compiled-core vs WASM-plug-in split, the system worker pool, and the sequencing for the full Python → Rust migration. Tracked under [noetl/ai-meta#45](https://github.com/noetl/ai-meta/issues/45) + [noetl/ai-meta#46](https://github.com/noetl/ai-meta/issues/46).
+- **[Sharding design (Phase F)](https://github.com/noetl/server/wiki/sharding-design)** — Phase F of [noetl/ai-meta#49](https://github.com/noetl/ai-meta/issues/49).  Natural shard boundary is the execution; `hash(execution_id) % N` on the full snowflake; gateway-aware routing for F; single-master cluster-wide tables.  R1 (design + endpoint inventory codification) shipped via [noetl/server#40](https://github.com/noetl/server/issues/40).
 
 ## Relationship to the Python control plane
 
