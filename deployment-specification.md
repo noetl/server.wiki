@@ -132,6 +132,50 @@ Typical patterns:
 The id is **not security-sensitive**; it's a deployment
 coordination knob.  Leaking it does not weaken anything.
 
+## Sharding
+
+Phase F R2 of [noetl/ai-meta#49](https://github.com/noetl/ai-meta/issues/49)
+added the `ShardConfig` + `shard_for(execution_id, N)` helper in
+`src/sharding.rs`.  R2 is **infrastructure only** — the helper is
+available to handlers but no live request path enforces shard
+membership yet.
+
+**Default behavior (current deployments):**
+
+`NOETL_SHARD_COUNT=1`, `NOETL_SHARD_INDEX=0` (both unset).
+`ShardConfig::owns(execution_id)` short-circuits to `true` for
+every execution — no routing change vs. pre-R2 behavior.
+
+**Enabling sharding (Phase F R4+ cutover):**
+
+1. Decide `N` for the cluster (typically a small power of two:
+   2, 4, 8, 16).
+2. Set `NOETL_SHARD_COUNT=N` cluster-wide (Helm value or
+   ConfigMap reference).
+3. Set `NOETL_SHARD_INDEX={0..N-1}` per-pod — distinct for each
+   replica.  See the patterns in [Snowflake ID
+   generation](#snowflake-id-generation) (StatefulSet ordinal /
+   Deployment Helm value).
+4. Update the gateway / ingress LB to route by
+   `hash(execution_id) % N` (Phase F R3 — not yet implemented).
+5. Partition the per-execution DB tables (Phase F R4).
+
+**Routing key derivation:**
+
+The shard for a given `execution_id` is
+`hash(execution_id) % shard_count` where `hash` is
+[`twox_hash::XxHash64`](https://crates.io/crates/twox-hash) with
+fixed seed `0`.  The seed + hash crate version pin the
+assignment forever — changing either invalidates every existing
+shard mapping, so neither must change once a deployment has
+started sharding.
+
+`src/sharding.rs` documents the hash-function choice (xxhash for
+good avalanche on sequential snowflake i64s; alternatives
+rejected: `DefaultHasher` is release-unstable; `ahash` default is
+seed-randomized; FNV-1a has weak distribution on sequential
+i64s).
+
 ## Environment variables
 
 All env vars the binary reads at startup, with the **why** behind
@@ -162,6 +206,8 @@ The envy prefix convention varies by config section:
 | `NOETL_RUNTIME_SWEEP_INTERVAL` | `30` | no | Seconds between runtime-pool offline-detection sweeps.  Larger value = workers take longer to be marked offline after a crash.  Default is appropriate for production. |
 | `NOETL_RUNTIME_OFFLINE_SECONDS` | (see code) | no | Heartbeat staleness threshold before a runtime row is marked offline.  Increase only when worker heartbeats are unreliable (poor network). |
 | `NOETL_SERVER_MACHINE_ID` | (derived from HOSTNAME) | **per-replica in prod** | 10-bit machine id (0–1023) for the application-side snowflake generator.  Each pod in a deployment MUST set a distinct value to avoid id collisions.  See [Snowflake ID generation](#snowflake-id-generation). Added in Phase F R1.5 ([noetl/server#42](https://github.com/noetl/server/pull/42)). |
+| `NOETL_SHARD_INDEX` | `0` | **per-replica when sharded** | Phase F R2 ([noetl/server#44](https://github.com/noetl/server/issues/44)).  Shard index `0..N-1` this replica owns.  Single-replica / pre-sharding deployments leave it unset (defaults to `0` with `NOETL_SHARD_COUNT=1` — no enforcement).  When `NOETL_SHARD_COUNT > 1` each replica MUST set a distinct value.  Startup validates `shard_index < shard_count` and panics otherwise (fail fast on config bug rather than silently mis-route).  See [Sharding](#sharding) below + [sharding-design](sharding-design) for the cross-cluster routing context. |
+| `NOETL_SHARD_COUNT` | `1` | **cluster-wide when sharded** | Phase F R2.  Total shard count for the cluster.  `1` (the default) disables sharding — every replica owns every `execution_id` and `ShardConfig::owns` short-circuits to `true`.  Every replica MUST agree on this value or routing diverges.  When operators raise it to `N > 1` (Phase F R4 cutover), the `NOETL_SHARD_INDEX` per replica must be set in lockstep. |
 | `NOETL_SCHEMA` | `noetl` | no | Postgres schema the server reads from / writes to.  Override only when running multiple NoETL deployments in one DB. |
 
 ### Database (`POSTGRES_*` + `DATABASE_URL`)
