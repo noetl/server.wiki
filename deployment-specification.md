@@ -54,7 +54,7 @@ What the binary expects from its environment to start cleanly:
 
 | Port | Protocol | Purpose | Bind |
 | :-: | :-- | :-- | :-- |
-| `8082` | HTTP | Main API surface — `/api/events`, `/api/commands/*`, `/api/executions/*`, `/api/catalog/*`, `/api/credentials/*`, `/api/keychain/*`, `/api/worker/pool/*`, `/api/runtime/*`, `/api/vars/*`, `/api/internal/*` | `${NOETL_HOST}:${NOETL_PORT}` (default `0.0.0.0:8082`) |
+| `8082` | HTTP | Main API surface — `/api/events`, `/api/commands/*`, `/api/executions/*`, `/api/catalog/*`, `/api/credentials/*`, `/api/keychain/*`, `/api/worker/pool/*`, `/api/runtime/*` (incl. `/api/runtime/shard-info` for the Phase F R3b drift-guard), `/api/vars/*`, `/api/internal/*` | `${NOETL_HOST}:${NOETL_PORT}` (default `0.0.0.0:8082`) |
 | `8082/metrics` | HTTP | Prometheus scrape endpoint.  Gated by `NOETL_DISABLE_METRICS` | same |
 | `8082/healthz` | HTTP | Liveness probe (returns 200 once Axum is serving) | same |
 | `8082/readyz` | HTTP | Readiness probe (200 only when Postgres + NATS are reachable) | same |
@@ -175,6 +175,44 @@ good avalanche on sequential snowflake i64s; alternatives
 rejected: `DefaultHasher` is release-unstable; `ahash` default is
 seed-randomized; FNV-1a has weak distribution on sequential
 i64s).
+
+### Diagnostic endpoint (Phase F R3b-1)
+
+Added in noetl-server v2.12.0 ([noetl/server#46](https://github.com/noetl/server/issues/46)).  Public, deterministic, no auth gate.
+
+```
+GET /api/runtime/shard-info?execution_id=<i64>&shard_count=<u32>
+```
+
+Returns the shard the server's `shard_for()` selects for the given pair, plus the server's own configured shard for diagnostic completeness:
+
+```json
+{
+  "execution_id": 320816801799737344,
+  "shard_count": 4,
+  "shard_index": 2,
+  "source": "noetl-server",
+  "hash_function": "twox_hash::XxHash64",
+  "seed": 0,
+  "server_config": {
+    "shard_index": 0,
+    "shard_count": 1
+  }
+}
+```
+
+Validation:
+
+- `execution_id` parses as `i64` (decimal); non-numeric → 400.
+- `shard_count` is required, range `1..=1024`; 0 or > 1024 → 400.
+- No default for `shard_count` — explicit param to avoid silently mixing the math output with the server's own deployment topology.
+
+**Companion endpoints**:
+
+- noetl-gateway's twin endpoint (Phase F R3b-2) returns the same shape with `source: "noetl-gateway"`.
+- The integration test in noetl/ops (Phase F R3b-3) POSTs to both and asserts they agree across a battery of `(execution_id, N)` pairs — catches end-to-end drift in the deployed `twox-hash` versions, seed constants, or byte-encoding choices.
+
+The endpoint is intentionally cheap: pure math, no DB access, no NATS publish.  Safe to leave reachable from internal networks; the shard math is not sensitive.
 
 ## Environment variables
 
