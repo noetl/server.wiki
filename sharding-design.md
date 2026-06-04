@@ -245,9 +245,88 @@ during R2 or earlier as standalone):
 ## Open question NOT decided in R1
 
 - **DB partition scheme: Citus vs per-shard schemas vs per-shard DBs.**
-  R4 decision.  Lean Citus; revisit if Citus's operational
-  characteristics (managed Postgres support, query planning,
-  rebalancing) prove inadequate.
+  R4 decision (recorded 2026-06-04): **per-shard physical DBs**,
+  NOT Citus.  Reason: Citus adds a Postgres-extension dep across
+  the deployed image (kind + GKE); per-shard physical DBs give
+  cluster-level isolation ("one slow query in shard 1 doesn't
+  block shard 0") with no extension.  Tradeoff: more ops cost
+  (N Postgres clusters) and a cluster-wide fan-out helper for
+  the `GET /api/executions` list endpoint (R4-4).
+
+## Phase G — keychain-backed shard endpoints (deferred decision)
+
+R4 ships with a flat **`NOETL_SHARDS` env var** carrying
+semicolon-separated DSN strings + an `NOETL_CLUSTER_DSN` env var
+for the cluster-wide master.  See R4-1 ([noetl/server#49](https://github.com/noetl/server/pull/49),
+v2.13.0) for the implementation.
+
+This is **the right shape for kind dev + single-cloud prod** but
+the wrong shape for multi-cloud + per-shard credential rotation
++ runtime topology changes.  The correct long-term shape is:
+
+| Layer | Where it lives |
+| :-- | :-- |
+| `NOETL_CLUSTER_DSN` env var | bootstrap — connects to cluster master |
+| `NOETL_KEYCHAIN_MASTER_KEY` env var | decrypts `noetl.keychain` (already exists per credential service) |
+| `noetl.keychain` (on cluster master) | per-shard creds + per-external-storage creds, encrypted |
+| **`noetl.shard_endpoint`** (NEW table, on cluster master) | shard topology; rows reference keychain aliases |
+| Per-shard pools | built at startup by resolving `shard_endpoint` rows + decrypting keychain entries |
+
+Proposed `noetl.shard_endpoint` schema:
+
+```sql
+CREATE TABLE noetl.shard_endpoint (
+    shard_index       int  PRIMARY KEY,
+    host              text NOT NULL,
+    port              int  DEFAULT 5432,
+    database          text DEFAULT 'noetl',
+    auth_kind         text NOT NULL,  -- 'gcp_workload_identity' |
+                                      -- 'aws_iam' | 'password' |
+                                      -- 'mtls_cert'
+    credential_alias  text REFERENCES noetl.keychain(alias),
+    active            bool NOT NULL DEFAULT true,
+    notes             text,
+    created_at        timestamptz NOT NULL DEFAULT now()
+);
+```
+
+`noetl.result_ref` (already exists for Arrow IPC pointers) gains:
+
+```sql
+ALTER TABLE noetl.result_ref
+    ADD COLUMN credential_alias text REFERENCES noetl.keychain(alias),
+    ADD COLUMN auth_kind         text;
+```
+
+So the same model covers BOTH:
+- NoETL-internal shard endpoints (cross-cloud, per-shard creds).
+- External storage pointers (GCS / S3 / MinIO / etc. — each row
+  carries its own credential alias).
+
+**Why deferred to Phase G**:
+
+- R4 needs to ship + kind-validate the routing + handler cutover
+  in a single-cloud configuration first.  The env-var DSN shape
+  is sufficient for that proof-of-shape.
+- Adding `noetl.shard_endpoint` + the keychain-resolution loader
+  is a multi-PR refactor of `ShardingConfig` + bootstrap.  Doing
+  it before R4-3/4/5 lands gates the rest of R4 on a design that
+  can mature on its own track.
+- Per [`agents/rules/execution-model.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/execution-model.md)
+  § "Secrets and credentials rule", tenant database DSNs are
+  business-logic credentials and belong in the keychain.  The
+  current `NOETL_SHARDS` env var is non-final for production
+  multi-cloud; it's documented as such here.
+
+**Phase G shape** (when it lands):
+
+| Round | Scope |
+| :-- | :-- |
+| G1 | `noetl.shard_endpoint` schema + cluster-master loader; `result_ref.credential_alias` migration. |
+| G2 | `ShardingConfig::from_cluster_db()` — env-var path becomes kind-dev fallback only. |
+| G3 | `/api/internal/shards/topology` endpoint for system-pool admin tooling. |
+| G4 | Hot-reload — refresh shard map on signal without restart. |
+| G5 | Cross-cloud kind validation (kind master + simulated remote shard via container network). |
 
 ## Validation
 
