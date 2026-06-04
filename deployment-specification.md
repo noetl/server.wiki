@@ -1,0 +1,267 @@
+# Deployment Specification
+
+This page is the durable reference for **deploying noetl-server**
+into any environment.  It covers the runtime contract the binary
+expects, the resources it consumes, the network surface it
+exposes, and — critically — every environment variable it reads,
+with the **why** behind each one.
+
+This page is the single source of truth for the deployment shape.
+**Any code change that adds, renames, removes, or shifts the
+meaning of an env var MUST update the
+[Environment Variables](#environment-variables) section in the
+same change set.**  Same rule for ports, dependencies, and runtime
+requirements.  See [`agents/rules/wiki-maintenance.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/wiki-maintenance.md).
+
+The matching deployment manifests live in
+[noetl/ops](https://github.com/noetl/ops) (Helm chart + kind
+overlays).  This wiki page describes what the manifests need to
+provide; the manifests are the implementation.
+
+## Component summary
+
+| Field | Value |
+| :-- | :-- |
+| Repo | [noetl/server](https://github.com/noetl/server) |
+| Binary | `noetl-control-plane` |
+| Container image | `noetl-server` (built from the repo's Dockerfile) |
+| Image versioning | crates.io version pinned in [`Cargo.toml`](https://github.com/noetl/server/blob/main/Cargo.toml); semver releases tagged `vX.Y.Z` |
+| Current version | see [`Cargo.toml`](https://github.com/noetl/server/blob/main/Cargo.toml) `package.version` |
+| Language / runtime | Rust 1.91+; Tokio multi-threaded |
+| Process model | Single binary, single process per pod |
+
+## Runtime contract
+
+What the binary expects from its environment to start cleanly:
+
+1. **Postgres reachable** at `${POSTGRES_HOST}:${POSTGRES_PORT}`
+   with the noetl schema migrated.  See [Database](#database).
+2. **NATS reachable** at `${NATS_URL}` (optional but strongly
+   recommended; without it the server runs in degraded mode and
+   doesn't publish command notifications).
+3. **Encryption key** present in `NOETL_ENCRYPTION_KEY` — required
+   to decrypt credentials at rest.  Absent → credential routes
+   return 500.
+4. **Machine ID** in `NOETL_SERVER_MACHINE_ID` per replica (Phase F
+   R1.5; see [Snowflake ID generation](#snowflake-id-generation)).
+   Absent → derives from `HOSTNAME`; fine for single-replica
+   dev, NOT fine for production replicas (hash collisions
+   produce duplicate snowflakes).
+
+## Network surface
+
+### Ports
+
+| Port | Protocol | Purpose | Bind |
+| :-: | :-- | :-- | :-- |
+| `8082` | HTTP | Main API surface — `/api/events`, `/api/commands/*`, `/api/executions/*`, `/api/catalog/*`, `/api/credentials/*`, `/api/keychain/*`, `/api/worker/pool/*`, `/api/runtime/*`, `/api/vars/*`, `/api/internal/*` | `${NOETL_HOST}:${NOETL_PORT}` (default `0.0.0.0:8082`) |
+| `8082/metrics` | HTTP | Prometheus scrape endpoint.  Gated by `NOETL_DISABLE_METRICS` | same |
+| `8082/healthz` | HTTP | Liveness probe (returns 200 once Axum is serving) | same |
+| `8082/readyz` | HTTP | Readiness probe (200 only when Postgres + NATS are reachable) | same |
+
+The metrics + health endpoints share the same port as the API
+intentionally so the LB only routes one port per replica.
+
+### Dependencies (outbound)
+
+| Target | Protocol | Why |
+| :-- | :-- | :-- |
+| PostgreSQL | TCP 5432 (default) | Event log, command queue, catalog, credentials, runtime registration.  See [Data Access Boundary](https://github.com/noetl/ai-meta/wiki/Data-Access-Boundary). |
+| NATS JetStream | TCP 4222 (default) | Publish command notifications to `noetl.commands.{system\|shared}.<execution_id>`.  Workers consume from these subjects. |
+
+The server does **not** call out to gateway, worker, or any
+third-party API.  All third-party traffic flows through workers.
+
+## Resources
+
+Recommended starting point for production.  Scale on RAM (Postgres
+connection pool) and CPU (axum request handling); requests/sec
+scale linearly with replica count once each replica's Postgres
+pool is saturated.
+
+| Resource | Request | Limit | Notes |
+| :-: | :-: | :-: | :-- |
+| CPU | 250m | 1000m | One replica handles ~1k req/s sustained at p95 < 100ms on the Phase B R4 load smoke. |
+| Memory | 256Mi | 512Mi | Dominated by sqlx pool + Tokio runtime; no large in-memory state. |
+
+Phase F (sharding) scales this horizontally — see
+[sharding-design](sharding-design).
+
+## Health probes
+
+| Probe | Path | Initial delay | Period | Failure threshold | Effect |
+| :-- | :-- | --: | --: | --: | :-- |
+| Liveness | `/healthz` | 10s | 10s | 3 | Pod restart |
+| Readiness | `/readyz` | 5s | 5s | 3 | Removed from Service endpoints |
+| Startup | `/healthz` | — | 5s | 30 | Gives the bin 150s to come up before liveness kicks in |
+
+`/readyz` checks Postgres + NATS reachability; the LB takes the
+replica out of rotation while it's not ready instead of restarting
+the pod (NATS hiccups don't need pod restarts).
+
+## Snowflake ID generation
+
+Phase F R1.5 of [noetl/ai-meta#49](https://github.com/noetl/ai-meta/issues/49)
+moved `event_id` / `command_id` / `execution_id` generation out of
+the DB-side `noetl.snowflake_id()` function into an app-side
+generator.  See [sharding-design](sharding-design) and
+[`src/snowflake.rs`](https://github.com/noetl/server/blob/main/src/snowflake.rs).
+
+**Each replica MUST set `NOETL_SERVER_MACHINE_ID` to a distinct
+10-bit value.**  Without that:
+
+- Local dev / single-node deployments: the server derives a
+  machine_id by hashing `HOSTNAME`.  Fine.
+- Multi-replica deployments: two pods with hostname-derived ids
+  can collide on the same 10-bit value.  Collisions produce
+  duplicate snowflakes (same `execution_id` minted by two
+  replicas in the same ms).  Set the env var explicitly.
+
+Typical patterns:
+
+- **StatefulSet**: derive from the pod ordinal —
+  `valueFrom: { fieldRef: { fieldPath: metadata.labels['apps.kubernetes.io/pod-index'] } }`,
+  pipe through an initContainer that emits the integer.  Sub-1024
+  replicas all distinct.
+- **Deployment**: assign a fixed integer per replica via Helm
+  values (`replicaIndex`), or generate from a CRD operator.
+- **Last resort**: leave unset and let `HOSTNAME` hashing
+  do its job; accept the collision risk if replica count stays
+  small.
+
+The id is **not security-sensitive**; it's a deployment
+coordination knob.  Leaking it does not weaken anything.
+
+## Environment variables
+
+All env vars the binary reads at startup, with the **why** behind
+each one.
+
+The envy prefix convention varies by config section:
+
+- **`NOETL_*`** — main app config (`src/config/app.rs`).
+- **`POSTGRES_*`** — DB config (`src/config/database.rs`).
+- **`NATS_*`** — NATS connection (used directly in `src/main.rs`).
+- A few unprefixed vars (`DATABASE_URL`, `HOSTNAME`) for
+  compatibility with standard tooling.
+
+### Main app (`NOETL_*`)
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_HOST` | `0.0.0.0` | no | Bind address for the HTTP server.  Override only when you don't want to accept traffic on all interfaces (rare in containers). |
+| `NOETL_PORT` | `8082` | no | Port the HTTP server listens on.  Match this in the Service spec + readiness probe. |
+| `NOETL_WORKERS` | (CPU count) | no | Tokio worker thread count.  Default of CPU count is correct for most workloads; reduce only for memory-constrained pods. |
+| `NOETL_DEBUG` | `false` | no | Enable debug-level tracing + verbose error responses.  **NEVER true in production** — exposes internal error details to clients. |
+| `NOETL_SERVER_NAME` | `noetl-control-plane` | no | Identifier the server uses in self-reporting (health endpoints, log fields).  Useful when running multiple servers behind one LB. |
+| `NOETL_ENCRYPTION_KEY` | — | **yes** | Base64-encoded 32-byte AES-256-GCM key for encrypting credentials at rest.  Read at startup; never logged.  Rotation is a multi-step procedure (re-encrypt all existing credential rows under the new key before retiring the old).  Absent → credential routes return 500. |
+| `NOETL_INTERNAL_API_TOKEN` | — | when `/api/internal/*` used | Constant-time-compared bearer token gating `/api/internal/*` routes (outbox claim, event projection, etc.).  Only the system worker pool's K8s ServiceAccount should hold this token; user playbooks must NOT see it.  Absent → internal routes return 401. |
+| `NOETL_PUBLIC_SERVER_URL` | — (localhost fallback) | yes for kind/GKE | URL workers should call back on when they receive a NATS command notification.  Embedded verbatim in the `server_url` field of each NATS message.  When unset, a `http://localhost:<port>` fallback is used; this won't work cross-pod in kind or GKE, so the deployment manifest must override. |
+| `NOETL_DISABLE_METRICS` | `false` | no | If `true`, the `/metrics` route is not registered.  Use only when running behind a separate metrics-export sidecar. |
+| `NOETL_AUTO_RECREATE_RUNTIME` | `true` | no | If `true`, the server re-registers the `noetl.runtime` row for itself at startup if missing.  Set `false` in environments where runtime rows are managed externally (operator). |
+| `NOETL_RUNTIME_SWEEP_INTERVAL` | `30` | no | Seconds between runtime-pool offline-detection sweeps.  Larger value = workers take longer to be marked offline after a crash.  Default is appropriate for production. |
+| `NOETL_RUNTIME_OFFLINE_SECONDS` | (see code) | no | Heartbeat staleness threshold before a runtime row is marked offline.  Increase only when worker heartbeats are unreliable (poor network). |
+| `NOETL_SERVER_MACHINE_ID` | (derived from HOSTNAME) | **per-replica in prod** | 10-bit machine id (0–1023) for the application-side snowflake generator.  Each pod in a deployment MUST set a distinct value to avoid id collisions.  See [Snowflake ID generation](#snowflake-id-generation). Added in Phase F R1.5 ([noetl/server#42](https://github.com/noetl/server/pull/42)). |
+| `NOETL_SCHEMA` | `noetl` | no | Postgres schema the server reads from / writes to.  Override only when running multiple NoETL deployments in one DB. |
+
+### Database (`POSTGRES_*` + `DATABASE_URL`)
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `DATABASE_URL` | — | when set, overrides individual `POSTGRES_*` | Full Postgres connection URL.  Standard ecosystem env var; honored as an override for cases where the connection comes from a managed Postgres service that emits a URL. |
+| `POSTGRES_HOST` | `localhost` | yes | Postgres host.  In kind: `postgres.noetl.svc`; in GKE: the Cloud SQL Proxy sidecar address. |
+| `POSTGRES_PORT` | `5432` | no | Postgres port. |
+| `POSTGRES_USER` | `noetl` | yes | Postgres user; needs SELECT/INSERT/UPDATE/DELETE on `noetl.*` plus EXECUTE on `noetl.snowflake_id()` (the latter is the DB-side fallback per `observability.md`). |
+| `POSTGRES_PASSWORD` | (empty) | yes for non-trust auth | Postgres password.  Should come from a K8s Secret, not the Deployment env directly. |
+| `POSTGRES_DATABASE` | `noetl` | no | Postgres database name. |
+| `POSTGRES_MAX_CONNECTIONS` | `10` | no | sqlx pool max.  Phase F R4 sharding will partition this across shards; until then, the math is `replicas × 10 ≤ Postgres max_connections − headroom`.  See `agents/rules/data-access-boundary.md`. |
+| `POSTGRES_MIN_CONNECTIONS` | `1` | no | sqlx pool min — keep at least one connection warm. |
+| `POSTGRES_ACQUIRE_TIMEOUT` | `30` | no | Seconds before a `pool.acquire()` call fails.  Increase only when Postgres is known to be slow under load. |
+
+### NATS
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NATS_URL` | — | recommended | NATS server URL (`nats://<host>:4222`).  Without it, the server runs in degraded mode and doesn't publish command notifications.  Workers see no work; useful for read-only deployments. |
+| `NATS_USER` | — | when NATS auth | NATS user. |
+| `NATS_PASSWORD` | — | when NATS auth | NATS password.  Should come from a K8s Secret. |
+
+The NATS connection accepts a `user:pass@` segment embedded in
+`NATS_URL`; the `NATS_USER` / `NATS_PASSWORD` form is the
+preferred shape per `async_nats::ConnectOptions::with_user_and_password`.
+
+### Misc / standard tooling
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `HOSTNAME` | (set by container runtime) | — | Fallback source for the snowflake machine_id when `NOETL_SERVER_MACHINE_ID` is unset.  Read at startup, hashed via FNV-1a to 10 bits. |
+| `COMPUTERNAME` | (Windows) | — | Same fallback as `HOSTNAME` on Windows hosts (rare for production but useful for local dev). |
+| `RUST_LOG` | (build default) | no | Standard `tracing-subscriber` filter.  Default sufficient; set to `noetl_server=debug,axum=info` for targeted debugging. |
+
+## Secrets handling
+
+Secrets must NOT be passed via plain `Deployment.spec.template.spec.containers[].env[].value`.
+
+| Secret | Storage | Mount as |
+| :-- | :-- | :-- |
+| `NOETL_ENCRYPTION_KEY` | K8s Secret (production) / sealed-secret (kind) | `valueFrom.secretKeyRef` |
+| `POSTGRES_PASSWORD` | K8s Secret | `valueFrom.secretKeyRef` |
+| `NATS_PASSWORD` | K8s Secret | `valueFrom.secretKeyRef` |
+| `NOETL_INTERNAL_API_TOKEN` | K8s Secret | `valueFrom.secretKeyRef` |
+
+In Cloud Build / GKE the K8s Secrets are projected from GCP
+Secret Manager via the standard CSI driver.
+
+Per [`agents/rules/execution-model.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/execution-model.md)
+"Secrets and credentials rule": **business-logic** secrets (third-
+party API tokens, tenant database DSNs) belong in the NoETL
+keychain, NOT in env vars.  The env vars above are the
+**platform-runtime** secrets — the server's own keys for talking
+to its own infrastructure.
+
+## Observability
+
+- **Metrics**: Prometheus surface at `/metrics` per
+  [`agents/rules/observability.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/observability.md).
+  Cardinality discipline: `execution_id` is a span attribute, NOT
+  a metric label (would blow up the registry).
+- **Tracing**: `tracing` spans on every boundary; `execution_id`
+  is a span field.
+- **Logs**: structured JSON via `tracing-subscriber`'s `json`
+  layer.  Default filter suppresses health endpoint noise per
+  [`agents/rules/logging.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/logging.md).
+- **Snowflake ID** is logged once at startup with its derivation
+  source (`NOETL_SERVER_MACHINE_ID` vs derived from HOSTNAME).
+  Useful for confirming the per-replica configuration is correct.
+
+## Validation procedure
+
+When changing any of the above, validate per
+[`agents/rules/deployment-validation.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/deployment-validation.md):
+
+1. `cargo build --release --bins`
+2. `cargo test --quiet`
+3. Build image locally + load into kind: `kind load docker-image …`
+4. Apply the manifests against `kubectl --context kind-noetl`
+5. Smoke-test the changed surface:
+   - For env-var changes: confirm the var lands in
+     `kubectl exec … env | grep <VAR>` AND that the binary
+     behaves as documented when the value is present, absent,
+     or invalid.
+   - For port / probe changes: confirm `kubectl get svc` shows
+     the right port + `kubectl describe pod` shows the probes
+     passing.
+
+Only after kind passes does the change roll forward to
+Cloud Build + GKE.
+
+## See also
+
+- [sharding-design](sharding-design) — Phase F design that
+  introduced `NOETL_SERVER_MACHINE_ID`.
+- [event-envelope](event-envelope) — the wire format the
+  server's HTTP API uses.
+- [runtime-shape](runtime-shape) — the 4-binary deployment
+  blueprint (server + publisher + projector + system_pool).
+- [noetl/ops Helm chart + manifests](https://github.com/noetl/ops) — the deployment-time implementation.
+- [`agents/rules/wiki-maintenance.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/wiki-maintenance.md) — the rule that requires this page to update in lockstep with code.

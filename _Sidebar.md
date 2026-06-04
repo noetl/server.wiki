@@ -13,6 +13,10 @@
 
 - [Sharding design (Phase F)](sharding-design)
 
+### Operations
+
+- [Deployment specification](deployment-specification)
+
 ### Related repos
 
 - [noetl/cli wiki](https://github.com/noetl/cli/wiki)
