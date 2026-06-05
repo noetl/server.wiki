@@ -85,9 +85,25 @@ The follow-up tracked under [noetl/ai-meta#49](https://github.com/noetl/ai-meta/
 | `actionable`      | Controls whether the orchestrator dispatches commands on this event.                                         |
 | `informative`     | Controls whether the event is log-only.                                                                      |
 
-Wire format also differs in two places: `EventRequest` encodes `execution_id` and `event_id` as `String` (browser JSON-number precision concession for the dashboard); `ExecutorEvent` uses `i64` for both.
+Wire format also differs in two places: `EventRequest` encodes `execution_id` and `event_id` as `String` on **output** (browser JSON-number precision concession for the dashboard); `ExecutorEvent` uses `i64` for both.
 
 So PR 3 didn't replace `EventRequest` with `ExecutorEvent`.  Instead, the **shared subset** (`execution_id`, `step`, `event_type`, `payload`/`context`, `meta`, `worker_id`, `event_id`, `status`, `created_at`) is now anchored to `noetl_events::ExecutorEvent` via the conversion impls.  Future changes to either type that break compat fail at the wire-compat tests below instead of being caught in a kind-validation cycle.
+
+### EE-5 follow-up — lax decode of integer execution_id / event_id (v2.19.1, 2026-06-04)
+
+EE-4 anchored the **shape** but not the **input wire type**.  When the Rust-only stack ran end-to-end in kind for [Phase F R5](https://github.com/noetl/ai-meta/issues/54), worker → server emission failed with serde "invalid type: integer `321079436235509760`, expected a string at line 1 column 34" — the worker emits `ExecutorEvent` with `execution_id: i64` over `.json(&event)` (JSON integer on the wire), and the server's `EventRequest.execution_id: String` strict-decoded to a string only.  Python had hidden the drift via Pydantic v2's lax int→str coercion; serde does not.
+
+Tracked on [noetl/ai-meta#55](https://github.com/noetl/ai-meta/issues/55) → [noetl/server#56](https://github.com/noetl/server/issues/56) → PR [noetl/server#57](https://github.com/noetl/server/pull/57) (v2.19.1).  Two custom deserializers (`deserialize_string_or_i64` for required + `deserialize_optional_string_or_i64` for `Option<String>`) accept BOTH wire shapes and route everything into the same `String` field.  Applied to three inbound fields:
+
+- `EventRequest.execution_id`
+- `EventRequest.event_id`
+- `BatchEventRequest.execution_id`
+
+**Outbound encoding stays `String`** — browser clients are unaffected and the documented design intent (avoid JSON-number precision loss for large snowflakes) is preserved.  The fix is purely input-side, in addition to the existing wire-compat tests.
+
+Six new unit tests pin the dual-shape contract: `test_event_request_accepts_integer_execution_id`, `test_event_request_accepts_string_execution_id`, `test_event_request_accepts_integer_event_id`, `test_event_request_event_id_null_is_none`, `test_batch_event_request_accepts_integer_execution_id`, `test_event_request_rejects_garbage_execution_id` (arrays / objects still 422).
+
+Validated end-to-end in kind (Rust server + Rust worker, Python deployments scaled to 0): `noetl exec tests/fixtures/playbooks/hello_world` runs through both steps to `playbook.completed` — the same scenario that returned `Failed to emit event` after 3 retries on v2.19.0.
 
 ### Wire-compat guard
 
