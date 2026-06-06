@@ -393,6 +393,51 @@ not on the metric.
 | `NOETL_SERVER_REGION` | (empty) | yes for residency-aware deployments | Server's home region (e.g. `us-east-1`).  Used as the fallback when a keychain entry doesn't declare its own `region:`.  Phase 6c (residency enforcement) will additionally compare this against an entry's region to fail-closed on cross-region fetches when `residency: strict`. |
 | `NOETL_SECRET_PROVIDER_TTL_SECONDS` | `0` (no TTL) | no | Phase 6b — TTL for the [`ProviderRegistry`] cache of `(provider_id, region) → Arc<dyn SecretProvider>`.  When set, an entry older than the TTL is rebuilt on next access.  Useful as an operator escape hatch before Phase 6d's dynamic-secret refresh path lands (short-lived AWS STS / Azure IMDS creds expire faster than the registry's process-lifetime default).  Unset or `0` ⇒ cache for process lifetime. |
 
+#### Residency policy (Phase 6c)
+
+Phase 6c puts a fail-closed gate in front of the resolver.  A credential
+tagged `region: eu-central-1` exists for a reason — usually data-residency
+obligations (GDPR's "data must stay in the EU") or contractual constraints.
+Without enforcement, a server in `us-east-1` resolving an EU-locked
+credential routes the *fetch* to the EU endpoint (Phase 6a), but the
+*cleartext* still lands in this server's memory.  This module is the gate
+that prevents the crossing.
+
+Three values for `KeychainDef.residency`:
+
+| Value | Behavior on `server_region` ≠ `entry_region` |
+| :-- | :-- |
+| `none` (default) | Resolution proceeds.  Back-compat for entries that pre-date 6c. |
+| `advisory` | Resolution proceeds AND `noetl_secret_residency_check_total{policy="advisory", decision="violation_allowed"}` bumps.  Operator-facing surface for the migration window before flipping to `strict`. |
+| `strict` | **Fail-closed.**  Resolver short-circuits with `AppError::ResidencyViolation` (HTTP 403, clear "credential X is region-locked to Y; this server is in Z" message that NEVER includes the value).  Cleartext never enters this server's memory.  Metric bumps with `decision="violation_blocked"` — alert-worthy. |
+
+Operators can grant per-credential allowlist exceptions via
+`KeychainDef.allowed_regions: [...]` — when this server's region appears
+there, resolution is allowed under any policy (`decision="allowed_in_allowlist"`).
+The empty string never matches an empty server region (defensive: a
+misconfigured allowlist can't silently disable the gate).
+
+The gate runs BEFORE the provider registry lookup, so a `strict`-mode
+violation does NOT create a `ProviderRegistry` entry, does NOT call
+`fetch`, and does NOT increment the Phase 6b duration histogram.  Only
+the residency-check counter records the denial.
+
+Cross-region routing is the natural follow-up (Phase 6e): "if a server
+in A is denied a credential whose home is B, route the request through a
+broker in B that re-seals to A's worker."  Until that ships, `strict`
+mode is a fail-closed boundary, not a routed-around constraint.
+
+**New metric.** `noetl_secret_residency_check_total{policy, decision}`:
+
+| policy | decision | When |
+| :-- | :-- | :-- |
+| `none` | `allowed_no_policy` | Default policy or empty `entry_region`; no enforcement happened. |
+| `advisory` | `allowed_same_region` | Server region matches entry region. |
+| `advisory` | `allowed_in_allowlist` | Server region is in `allowed_regions`. |
+| `advisory` | `violation_allowed` | Mismatch, but advisory mode lets it through.  **Migration-window signal**. |
+| `strict` | `allowed_same_region` / `allowed_in_allowlist` | Same as advisory. |
+| `strict` | `violation_blocked` | **Fail-closed denial.  Alert.** |
+
 #### Provider registry caching (Phase 6b)
 
 The resolver's cache-miss path (`resolve_keychain_entry`) used to call
