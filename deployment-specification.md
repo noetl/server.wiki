@@ -698,6 +698,59 @@ preferred shape per `async_nats::ConnectOptions::with_user_and_password`.
 | `COMPUTERNAME` | (Windows) | — | Same fallback as `HOSTNAME` on Windows hosts (rare for production but useful for local dev). |
 | `RUST_LOG` | (build default) | no | Standard `tracing-subscriber` filter.  Default sufficient; set to `noetl_server=debug,axum=info` for targeted debugging. |
 
+### Wallet KEK rotation primitives (Phase 7a)
+
+Phase 7 of the Secrets Wallet umbrella ([noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61))
+hardens the wallet for the operational lifecycle — rotation, audit, and
+auto-renewal.  Phase 7a ships the rotation **primitives**: per-record
+KEK version tracking surfaces (already present in the Phase-1 storage
+format via `WrappedDek.key_version`), the `KeyManager` trait reports
+its current key version, and `EnvelopeCipher::rewrap_storage_string`
+turns one stored envelope into a re-wrapped one without ever
+reconstructing the plaintext.
+
+The actual rotation endpoint + table scans land in Phase 7a.2 — this
+round establishes the in-process API the rotation job will iterate.
+
+**API surface:**
+
+- `KeyManager::current_key_version() -> &str` — what the next
+  `wrap_dek` call will tag.  `LocalDevKms` reports the version string
+  from its constructor (`"v1"` by default); real KMS implementations
+  override with their provider-reported version.
+- `EnvelopeCipher::rewrap_storage_string(raw: &str) -> AppResult<RewrapOutcome>`:
+  - Parses `raw` as a stored envelope (`StoredEnvelope` JSON).
+  - If `wrapped.key_version == current_key_version()` → returns
+    `RewrapOutcome::Skipped { key_version }`.
+  - Else: unwraps the DEK under the historical KEK version, re-wraps
+    under the current version, returns
+    `RewrapOutcome::Rewrapped { old_key_version, new_key_version, new_storage_string }`.
+  - **Plaintext is never reconstructed** — pure DEK re-wrap; AES-GCM
+    ciphertext bytes stay byte-identical.
+
+**New metric:**
+
+`noetl_wallet_rotate_total{table, status}` — counter, per
+`agents/rules/observability.md` Principle 1.  `table ∈ {credential,
+keychain}`; `status ∈ {skipped, rewrapped, failed_unwrap, failed_wrap,
+parse_error}`.  `failed_unwrap` is the alert-worthy combination — it
+means the rotation can't complete without operator intervention (the
+KMS deleted the historical key version).
+
+**Operator workflow (Phase 7a.2 endpoint surface, pending):**
+
+1. Operator bumps the KEK version in the KMS provider (GCP KMS:
+   `:rotateAtTime`; AWS KMS: `aws kms create-key-rotation-schedule`).
+2. New records (`POST /api/credentials`) automatically use the new
+   version — no migration needed for them.
+3. To re-wrap existing records, operator triggers the rotation job
+   (`POST /api/internal/wallet/rotate-kek`, 7a.2).  Each row's stored
+   envelope flows through `rewrap_storage_string`; skips are cheap
+   (no KMS call), rewraps emit the new storage string back to the row.
+4. Diagnostic `GET /api/internal/wallet/key-status` (7a.2) reports
+   per-table per-version counts so operators can confirm the rotation
+   completed before deleting the old KMS version.
+
 ## Secrets handling
 
 Secrets must NOT be passed via plain `Deployment.spec.template.spec.containers[].env[].value`.
