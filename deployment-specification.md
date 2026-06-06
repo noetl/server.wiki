@@ -389,6 +389,72 @@ is Phase 4b; encrypting the payload to the worker's key is Phase 5.
 **Probe interaction:** see the [mTLS caveat](#health-probes) — with a client
 CA set, switch K8s probes to `tcpSocket`.
 
+### Sealed credential delivery (Phase 5)
+
+Secrets Wallet Phase 5 ([noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61))
+adds defense-in-depth on top of the Phase-4 mTLS transport: mTLS encrypts the
+*wire*, sealing encrypts the *payload* to a key only the recipient worker
+holds.  The cleartext exists only briefly inside the server process at seal
+time; an operator with `kubectl exec` on the server pod sees only ciphertext
+in the response body.
+
+- Phase 5a ([noetl/server#107](https://github.com/noetl/server/pull/107),
+  v2.32.0) — `src/crypto/sealed.rs` primitives.
+- Phase 5b ([noetl/server#108](https://github.com/noetl/server/pull/108)) —
+  wire format + endpoint (this section).
+- Phase 5c — worker side (ephemeral keypair + unseal + `zeroize`).
+
+**Worker registration:** the worker opts in by including a base64-encoded
+32-byte X25519 public key in the `runtime` JSONB blob of `POST
+/api/worker/pool/register`:
+
+```json
+{
+  "name": "worker-rust-pool",
+  "kind": "worker_pool",
+  "status": "ready",
+  "runtime": {
+    "worker_public_key": "<base64-32-byte-x25519-pub>"
+  }
+}
+```
+
+No schema migration is needed — the `runtime` column already accepts
+arbitrary metadata.  Workers that don't send a key keep working unchanged
+(only the sealing endpoint reads the field).
+
+**Endpoint:** `GET /api/credentials/{identifier}/sealed?worker_id=<name>`
+
+Returns a `SealedEnvelope` JSON addressed to the worker named by
+`worker_id` (matched against the `kind=worker_pool` row in
+`noetl.runtime`):
+
+```json
+{
+  "alg": "x25519-hkdf-sha256-chacha20-poly1305",
+  "v": 1,
+  "eph_pub":    "<32 bytes b64>",
+  "ciphertext": "<n+16 bytes b64>"
+}
+```
+
+The plaintext that the AEAD ciphertext encrypts is the same JSON
+`CredentialResponse` shape `GET /api/credentials/{identifier}` returns with
+`include_data=true`.  The worker recovers it by running X25519 ECDH against
+its long-lived secret + the envelope's `eph_pub`, deriving the AEAD key + a
+12-byte nonce via HKDF-SHA256 with info `"noetl-sealed-v1"`, and ChaCha20-
+Poly1305 decrypting with AAD `<alg>|v=<v>`.
+
+`400 BadRequest` is returned when the worker_pool row exists but didn't
+register a `worker_public_key` (or the row is missing entirely) — the error
+message points at the runtime-row condition so the operator can fix
+registration.
+
+**Observability:** `noetl_credentials_sealed_total{status}` counter where
+`status` ∈ {`ok`, `no_pubkey`, `worker_not_found`, `seal_error`,
+`credential_error`}; pairs with a `credential.seal` span that carries
+`worker_id`, `identifier`, and (when provided) `execution_id`.
+
 ### Database (`POSTGRES_*` + `DATABASE_URL`)
 
 | Variable | Default | Required | Why |
