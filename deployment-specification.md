@@ -698,6 +698,56 @@ preferred shape per `async_nats::ConnectOptions::with_user_and_password`.
 | `COMPUTERNAME` | (Windows) | — | Same fallback as `HOSTNAME` on Windows hosts (rare for production but useful for local dev). |
 | `RUST_LOG` | (build default) | no | Standard `tracing-subscriber` filter.  Default sufficient; set to `noetl_server=debug,axum=info` for targeted debugging. |
 
+### Secret-resolution audit service (Phase 7b primitives)
+
+Phase 7b adds a durable audit trail of every credential resolution.
+Compliance regimes (SOC 2, ISO 27001, FedRAMP, PCI-DSS) require a
+queryable trail with retention measured in years; the tracing-span
+surface alone evaporates with log retention.  This round ships the
+**in-process service** — `AuditSink` trait, `AuditEvent` shape, sync
++ async write modes, the strict-mode env gate, and the new metric.
+Phase 7b.2 wires the actual `noetl.secret_audit` table + the
+`GET /api/internal/secret-audit` query endpoint + the handler
+integration site.
+
+**Wire shape (`AuditEvent`):**
+
+| Field | Type | Notes |
+| :-- | :-- | :-- |
+| `audit_id` | i64 | Application-side snowflake (per observability.md Principle 3). |
+| `occurred_at` | TIMESTAMPTZ | Wall-clock at event construction. |
+| `credential` | TEXT | Alias / identifier the resolver was asked for. |
+| `operation` | TEXT | Bounded enum: `get_sealed` / `cross_region_broker_serve` / `resolve_keychain` / `get_credential`. |
+| `outcome` | TEXT | Bounded enum: `ok` / `residency_violation` / `broker_unreachable` / `credential_not_found` / `no_pubkey` / `wrong_region` / `provider_fetch_error` / `template_error`. |
+| `worker_id` | TEXT? | When the surface knew one (sealed path). |
+| `execution_id`, `parent_execution_id` | i64? | Forwarded execution context. |
+| `server_region` | TEXT? | Which server-region served the request. |
+| `broker_region` | TEXT? | When the resolution chained through Phase-6e cross-region routing. |
+| `kek_version` | TEXT? | The KEK version on the record at access time (Phase-7a). |
+| `notes` | TEXT? | Short free-text for operators.  **Never the secret value.** |
+
+**Two write modes:**
+
+- **Async fire-and-forget** (default) — `SecretAuditService::record_async`
+  spawns a tokio task; the resolver doesn't block.  Failed writes log
+  a span warning and increment
+  `noetl_secret_audit_writes_total{status="dropped_async"}`.  Used
+  when the audit is for forensics, not gate.
+- **Strict** — `SecretAuditService::record_strict` awaits the write.
+  If it fails, the resolution propagates the error.  Used when
+  compliance requires the row exist BEFORE the value is released.
+  Flip via `NOETL_SECRET_AUDIT_REQUIRED=true`.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_SECRET_AUDIT_REQUIRED` | `false` | no | When `true` (or `1` / `yes`), strict-mode is on: a failed audit write blocks the resolution.  Used for compliance regimes that mandate the row exist before the value is released. |
+
+**New metric.** `noetl_secret_audit_writes_total{operation, outcome, status}`
+— counter.  `status ∈ {written, dropped_async, failed_strict}`.
+`failed_strict` is the alert-worthy combination — it means the wallet
+refused to release a credential because the audit couldn't be
+recorded.
+
 ### Wallet KEK rotation primitives (Phase 7a)
 
 Phase 7 of the Secrets Wallet umbrella ([noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61))
