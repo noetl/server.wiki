@@ -287,6 +287,22 @@ Role granting `secrets: [get, list]` to the server SA before a `provider: k8s`
 keychain entry can resolve.  (Kind validation uses a manually-applied
 `noetl-server-secrets-reader` Role/RoleBinding.)
 
+**HashiCorp Vault (`provider: vault`)** — reads a **KV v2** secret via the
+Vault REST API (`GET <addr>/v1/<mount>/data/<path>`), authenticating with
+`X-Vault-Token`.  Like Kubernetes Secrets, Vault can run in-cluster, so this
+backend is fully kind-validatable.  A keychain entry references a value as
+`[<mount>/]<path>#<key>` (a bare `[<mount>/]<path>` requires the secret to hold
+exactly one key); the `metadata.version` is carried as the value version.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `VAULT_ADDR` | `http://127.0.0.1:8200` | yes (real Vault) | Vault server address.  In kind: `http://vault.<ns>.svc:8200`. |
+| `VAULT_TOKEN` | — | one of token sources | Vault token for the `X-Vault-Token` header.  A **platform credential** (the server's own auth to Vault), so env/Secret is acceptable per the secrets rule.  Production should prefer the Vault Kubernetes auth method (SA JWT → Vault token) over a static token — a follow-up. |
+| `NOETL_VAULT_TOKEN_FILE` | — | alt to `VAULT_TOKEN` | Token file path; re-read per fetch (rotating tokens). |
+| `VAULT_NAMESPACE` | — | Enterprise only | Sent as `X-Vault-Namespace`. |
+| `NOETL_VAULT_KV_MOUNT` | `secret` | no | Default KV v2 mount when a ref omits `<mount>/`. |
+| `NOETL_VAULT_CA_FILE` | — | for `https://` Vault | CA bundle, added as a trust root. |
+
 ### Database (`POSTGRES_*` + `DATABASE_URL`)
 
 | Variable | Default | Required | Why |
