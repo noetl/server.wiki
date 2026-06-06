@@ -393,6 +393,60 @@ not on the metric.
 | `NOETL_SERVER_REGION` | (empty) | yes for residency-aware deployments | Server's home region (e.g. `us-east-1`).  Used as the fallback when a keychain entry doesn't declare its own `region:`.  Phase 6c (residency enforcement) will additionally compare this against an entry's region to fail-closed on cross-region fetches when `residency: strict`. |
 | `NOETL_SECRET_PROVIDER_TTL_SECONDS` | `0` (no TTL) | no | Phase 6b — TTL for the [`ProviderRegistry`] cache of `(provider_id, region) → Arc<dyn SecretProvider>`.  When set, an entry older than the TTL is rebuilt on next access.  Useful as an operator escape hatch before Phase 6d's dynamic-secret refresh path lands (short-lived AWS STS / Azure IMDS creds expire faster than the registry's process-lifetime default).  Unset or `0` ⇒ cache for process lifetime. |
 
+#### Cross-region broker (Phase 6e)
+
+Phase 6c's residency gate is **fail-closed**: a server in `us-east-1`
+denied a credential whose home is `eu-central-1` returns HTTP 403 — the
+workflow step fails.  That's correct for hard-isolation use cases, but
+the more common operational shape is "the credential should be resolved
+IN the EU and the cleartext should never leave EU memory, but the
+worker that needs it happens to run in US."  Phase 6e wires this
+pattern up by chaining residency-denied resolutions through a **broker
+server in the credential's home region** that re-seals the result to the
+requesting worker via the Phase-5 sealing primitives.  Only the sealed
+envelope crosses the wire; only the addressed worker can open it.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_SECRET_BROKER_REGISTRY` | `""` | when running with cross-region fallback | JSON object mapping `region → broker_url`, e.g. `{"eu-central-1": "https://noetl-broker-eu.example.com"}`.  Empty / malformed → fail-closed pre-6e behaviour (a strict-mode residency denial bubbles up as 403). |
+| `NOETL_SECRET_BROKER_TIMEOUT_SECS` | `10` | no | Per-request timeout for the cross-region broker call.  Tune up for high-latency interconnects. |
+
+**New endpoint** — `POST /api/internal/cross-region/resolve` (peer-server
+side).  Body: `{alias, worker_public_key_b64, worker_id, execution_id,
+parent_execution_id, expected_entry_region, requesting_region}`.
+Response: a `SealedEnvelope` addressed to the requesting worker's
+pubkey.
+
+Defense in depth: before sealing, the broker compares its own
+`server_region()` against the request's `expected_entry_region` and
+returns 403 on mismatch.  Stale or misconfigured peer registries can't
+silently coerce a server into serving credentials for the wrong region.
+
+**Resolver fallback** — when `GET /api/credentials/{id}/sealed?worker_id=...`
+fails with `AppError::ResidencyViolation` and `NOETL_SECRET_BROKER_REGISTRY`
+has an entry for the credential's region, the requesting server forwards
+the call to the broker (with the worker's pubkey carried across) and
+returns the broker's sealed envelope directly.  Cleartext stays in the
+home region.
+
+**Per-credential opt-out** — `KeychainDef.no_broker_fallback: true`
+forces the strict-mode behaviour regardless of registry config.  Used
+for credentials whose policy says "this data physically cannot leave
+its home region, full stop."
+
+**Two new metrics:**
+
+- `noetl_secret_broker_call_total{broker_region, outcome}` — counter.
+  `outcome ∈ {ok, unreachable, denied_by_broker, wrong_region,
+  bad_pubkey, resolve_error, serialize_error, seal_error}`.
+  `wrong_region` is the alert-worthy combination — it means a peer's
+  broker registry is out of date.
+- `noetl_secret_broker_call_duration_seconds{broker_region}` —
+  histogram of cross-region round-trip latency, bucketed `[0.05, 0.1,
+  0.25, 0.5, 1, 2, 5]` seconds.  Observed regardless of outcome so a
+  dashboard surfaces "broker is slow" + "broker is failing"
+  independently.
+
 #### Dynamic short-lived secrets (Phase 6d primitives)
 
 Some providers return secrets the issuer expires on a clock — AWS STS
