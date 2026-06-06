@@ -99,6 +99,15 @@ Phase F (sharding) scales this horizontally — see
 replica out of rotation while it's not ready instead of restarting
 the pod (NATS hiccups don't need pod restarts).
 
+**mTLS caveat.** When `NOETL_TLS_CLIENT_CA` is set (mTLS), an
+HTTP(S) `httpGet` probe **cannot** pass — Kubernetes probes don't
+present a client certificate, so the TLS handshake is rejected
+before the path is ever evaluated.  Switch the liveness/readiness
+probes to `tcpSocket` (a port-open check), or terminate mTLS at a
+sidecar / serve health on a separate non-mTLS port.  Server-only
+TLS (no client CA) works with an `httpGet` probe at `scheme: HTTPS`.
+See [Transport security](#transport-security-tls--mtls).
+
 ## Snowflake ID generation
 
 Phase F R1.5 of [noetl/ai-meta#49](https://github.com/noetl/ai-meta/issues/49)
@@ -247,6 +256,9 @@ The envy prefix convention varies by config section:
 | `NOETL_SHARD_INDEX` | `0` | **per-replica when sharded** | Phase F R2 ([noetl/server#44](https://github.com/noetl/server/issues/44)).  Shard index `0..N-1` this replica owns.  Single-replica / pre-sharding deployments leave it unset (defaults to `0` with `NOETL_SHARD_COUNT=1` — no enforcement).  When `NOETL_SHARD_COUNT > 1` each replica MUST set a distinct value.  Startup validates `shard_index < shard_count` and panics otherwise (fail fast on config bug rather than silently mis-route).  See [Sharding](#sharding) below + [sharding-design](sharding-design) for the cross-cluster routing context. |
 | `NOETL_SHARD_COUNT` | `1` | **cluster-wide when sharded** | Phase F R2.  Total shard count for the cluster.  `1` (the default) disables sharding — every replica owns every `execution_id` and `ShardConfig::owns` short-circuits to `true`.  Every replica MUST agree on this value or routing diverges.  When operators raise it to `N > 1` (Phase F R4 cutover), the `NOETL_SHARD_INDEX` per replica must be set in lockstep. |
 | `NOETL_SCHEMA` | `noetl` | no | Postgres schema the server reads from / writes to.  Override only when running multiple NoETL deployments in one DB. |
+| `NOETL_TLS_CERT` | — | with `NOETL_TLS_KEY` | PEM server-certificate-chain path.  Set together with `NOETL_TLS_KEY` to serve **HTTPS** instead of plain HTTP.  Setting exactly one of cert/key is a fail-fast misconfiguration (startup errors).  See [Transport security](#transport-security-tls--mtls). |
+| `NOETL_TLS_KEY` | — | with `NOETL_TLS_CERT` | PEM private-key path for `NOETL_TLS_CERT` (PKCS#8 / PKCS#1 / SEC1).  Never logged. |
+| `NOETL_TLS_CLIENT_CA` | — | for mTLS | PEM CA-bundle path.  When set (cert+key already on), the listener **requires + verifies client certs (mTLS)** against this CA.  Absent → server-only TLS (any client).  Enables the authenticated worker↔server credential channel (Secrets Wallet Phase 4). |
 
 ### Secret providers (keychain resolution)
 
@@ -302,6 +314,36 @@ exactly one key); the `metadata.version` is carried as the value version.
 | `VAULT_NAMESPACE` | — | Enterprise only | Sent as `X-Vault-Namespace`. |
 | `NOETL_VAULT_KV_MOUNT` | `secret` | no | Default KV v2 mount when a ref omits `<mount>/`. |
 | `NOETL_VAULT_CA_FILE` | — | for `https://` Vault | CA bundle, added as a trust root. |
+
+### Transport security (TLS / mTLS)
+
+Secrets Wallet Phase 4a ([noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61),
+[noetl/server#103](https://github.com/noetl/server/pull/103)) — the
+transport half of sealed secret delivery.  The control-plane API serves
+**plain HTTP by default** (unchanged); the listener opts in to TLS purely
+through the three `NOETL_TLS_*` env vars above:
+
+| `NOETL_TLS_CERT` | `NOETL_TLS_KEY` | `NOETL_TLS_CLIENT_CA` | Mode |
+| :-: | :-: | :-: | :-- |
+| unset | unset | — | Plain HTTP (default) |
+| set | set | unset | HTTPS, any client |
+| set | set | set | **mTLS** — client cert required + verified against the CA |
+| exactly one of cert/key | | — | Startup error (fail fast) |
+
+TLS is built on the **`ring`** rustls provider the rest of the stack already
+uses (no aws-lc-rs clash); `axum-server` `bind_rustls` serves the encrypted
+listener with graceful shutdown.  mTLS uses a `WebPkiClientVerifier` over the
+`NOETL_TLS_CLIENT_CA` bundle.
+
+The cert/key/CA are mounted into the pod from a K8s `Secret`; the manifests
+that wire the volume + env live in [noetl/ops](https://github.com/noetl/ops).
+mTLS is what authenticates + encrypts the worker→server credential fetch
+(`GET /api/credentials/<alias>`) so the resolved secret no longer travels
+plaintext on the wire.  The **worker-side** mTLS client (`ControlPlaneClient`)
+is Phase 4b; encrypting the payload to the worker's key is Phase 5.
+
+**Probe interaction:** see the [mTLS caveat](#health-probes) — with a client
+CA set, switch K8s probes to `tcpSocket`.
 
 ### Database (`POSTGRES_*` + `DATABASE_URL`)
 
