@@ -157,6 +157,14 @@ Production Python code uses **dot-notation** event types (`step.exit`, `call.don
 
 EE-4 loosened `EventType` to `str`; semantic validation now lives at the call site (orchestrator + projector) where the real taxonomy is enforced.  The dot-notation values are the actual production taxonomy; the Literal was aspirational and never matched reality.
 
+## Terminal events on orchestrator evaluate failure (v2.27.2, 2026-06-05)
+
+`handlers::events::trigger_orchestrator` calls `WorkflowOrchestrator::evaluate`.  A **deterministic** evaluate failure — an invalid template in a step body (e.g. `{{ ctx.* }}` rendered by `engine::commands::build_tool_command`), an unknown step in a `next` arc, malformed routing — fails identically on every retry.  Before v2.27.2 the caller logged only a `WARN` and returned `Ok`, emitting **no terminal event**; the execution stayed `RUNNING` forever and `GET /api/executions/{id}` never resolved.
+
+Now `trigger_orchestrator` emits a terminal **`playbook.failed`** event (status `FAILED`, the error surfaced in `result.context.error`, parented on the trigger event) on an evaluate `Err`, so the run resolves to FAILED.  Transient/infra errors *before* evaluate (DB load of events / catalog) keep `?`-propagating to the WARN-only path — those are retryable and must not kill a recoverable execution.
+
+This is the same stall class as the `command.failed` fix in [noetl/ai-meta#58](https://github.com/noetl/ai-meta/issues/58): a deterministic failure must still produce a terminal event.  Surfaced by the [noetl/ai-meta#54](https://github.com/noetl/ai-meta/issues/54) e2e regression sweep ([noetl/server#95](https://github.com/noetl/server/pull/95), closes [server#94](https://github.com/noetl/server/issues/94)); the list-status aggregation maps `playbook.failed` → `FAILED`.
+
 ## See also
 
 - [Rust noetl-server `handlers::events`](https://github.com/noetl/server/blob/main/src/handlers/events.rs) — `EventRequest` + the `From` / `TryFrom` impls anchoring to `noetl-events`.
