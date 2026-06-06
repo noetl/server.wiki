@@ -391,6 +391,34 @@ not on the metric.
 | Variable | Default | Required | Why |
 | :-- | :-- | :-: | :-- |
 | `NOETL_SERVER_REGION` | (empty) | yes for residency-aware deployments | Server's home region (e.g. `us-east-1`).  Used as the fallback when a keychain entry doesn't declare its own `region:`.  Phase 6c (residency enforcement) will additionally compare this against an entry's region to fail-closed on cross-region fetches when `residency: strict`. |
+| `NOETL_SECRET_PROVIDER_TTL_SECONDS` | `0` (no TTL) | no | Phase 6b — TTL for the [`ProviderRegistry`] cache of `(provider_id, region) → Arc<dyn SecretProvider>`.  When set, an entry older than the TTL is rebuilt on next access.  Useful as an operator escape hatch before Phase 6d's dynamic-secret refresh path lands (short-lived AWS STS / Azure IMDS creds expire faster than the registry's process-lifetime default).  Unset or `0` ⇒ cache for process lifetime. |
+
+#### Provider registry caching (Phase 6b)
+
+The resolver's cache-miss path (`resolve_keychain_entry`) used to call
+`build_secret_provider(provider)` on every fetch — re-reading env vars,
+rebuilding the `reqwest::Client` (TLS bundle reparse on the rustls path),
+reparsing IMDS / token state.  Phase 6b adds a server-side
+**`ProviderRegistry`** keyed by `(provider_id, region)` so the per-region
+instance is built once and reused.
+
+Two new metrics per `agents/rules/observability.md` Principle 1:
+
+- **`noetl_secret_provider_build_total{provider, region, status}`** —
+  counter.  `status` is `cache_hit` / `ok` / `error`.  Together with the
+  Phase 6a `noetl_secret_resolve_total` this answers two operator
+  questions: "is the cache effective?" (`cache_hit / (ok + cache_hit)`
+  ratio) and "is a region's provider down?" (`error` per-region rate).
+- **`noetl_secret_resolve_duration_seconds{provider, region}`** —
+  histogram of resolve wall-clock latency, bucketed
+  `[5 ms, 10 ms, 25 ms, 50 ms, 100 ms, 250 ms, 500 ms, 1 s, 2 s, 5 s]`
+  to span the range where cloud secret managers and Vault clusters
+  actually live.  Observed regardless of outcome so a dashboard surfaces
+  "everything's slow" + "everything's failing" independently (timeouts
+  dominate failure-mode wall-clock).
+
+`execution_id` is NOT a label on either — it lives on the matching
+`secret.resolve` tracing span per Principle 4.
 
 ### Transport security (TLS / mTLS)
 
