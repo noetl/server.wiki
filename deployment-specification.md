@@ -359,6 +359,39 @@ Identity) + a pre-fetched token.  The AAD client-credentials flow (tenant id +
 client id + client secret) is a follow-up — needed only when a workload is
 deployed somewhere IMDS isn't available.
 
+#### Region routing (Phase 6a)
+
+Secrets Wallet Phase 6a (residency-aware distributed resolution) plumbs the
+keychain entry's home region through the resolver into the provider, so each
+fetch hits the right regional endpoint / vault / cluster instead of the
+server's default.
+
+- **`KeychainDef.region`** — optional field on each keychain entry
+  (`region: us-east-1`, `region: europe-west4`).  When set, it propagates into
+  the [`SecretRef::region`] the provider receives.
+- **AWS** consumes it as the regional endpoint host
+  (`secretsmanager.<region>.amazonaws.com`) — same shape as the existing
+  `<region>:` ref-prefix override; the prefix wins when both are set.
+- **Azure / Vault** use it for vault / cluster routing (a per-region vault or
+  Vault cluster lives behind a region-shaped DNS name).
+- **GCP** includes it in the resource id where the project is region-bound.
+
+When `KeychainDef.region` is unset, the resolver falls back to
+`NOETL_SERVER_REGION` (server-side env, see below).  When that is also unset
+(legacy mode), the provider falls back to its own default (e.g. `AWS_REGION`)
+and the metric records `region="-"`.
+
+Per `agents/rules/observability.md` Principle 1 every resolution increments
+**`noetl_secret_resolve_total{provider, region, status}`** — `status` is `ok` /
+`provider_fetch_error` / `template_error`.  Region is a low-cardinality label
+(operators deploy into low-tens of regions); resolution latency lives on the
+matching `secret.resolve` tracing span (with `execution_id` per Principle 4),
+not on the metric.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_SERVER_REGION` | (empty) | yes for residency-aware deployments | Server's home region (e.g. `us-east-1`).  Used as the fallback when a keychain entry doesn't declare its own `region:`.  Phase 6c (residency enforcement) will additionally compare this against an entry's region to fail-closed on cross-region fetches when `residency: strict`. |
+
 ### Transport security (TLS / mTLS)
 
 Secrets Wallet Phase 4a ([noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61),
