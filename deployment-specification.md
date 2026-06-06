@@ -447,6 +447,66 @@ its home region, full stop."
   dashboard surfaces "broker is slow" + "broker is failing"
   independently.
 
+#### Token auto-renewal (Phase 7c primitives)
+
+OAuth2 / JWT access tokens with `expires_in` are the dominant
+short-lived credential shape in production.  Phase 6d added
+`SecretValue.expires_at` + cache-TTL plumbing so the Phase-3c cache
+doesn't store something already dead.  But that path is **reactive**:
+when `expires_at` is past, the row is evicted; on the next worker
+fetch, the resolver re-runs the auth playbook (slow path — 200ms – 2s
+of round-trips).
+
+Phase 7c adds **proactive refresh-before-expiry**.  When a cached
+row's remaining lifetime drops below
+`KEYCHAIN_CACHE_REFRESH_WINDOW_SECS`, the resolver returns the still-
+valid cached value AND spawns a background refresh.  The worker
+that triggered the refresh sees the cached fast path; subsequent
+workers hit the freshly-refreshed value.  Tail latency stays flat
+across token rotations.
+
+This round ships the **decision primitive** + the metric surface.
+The actual cache + resolver wire-up + stampede collapse mutex land
+in Phase 7c.2.
+
+**API surface:**
+
+- `secrets::dynamic::should_refresh(expires_at, refresh_window, now) -> bool`:
+  - Returns `false` when `expires_at` is None (long-lived secret;
+    eviction-only path).
+  - Returns `false` when `expires_at <= now` (already past; eviction,
+    not refresh).
+  - Returns `true` when `expires_at - refresh_window <= now`
+    (inside the window, still valid).
+- `secrets::dynamic::should_refresh_default(expires_at, now)` —
+  reads `refresh_window` from env.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `KEYCHAIN_CACHE_REFRESH_WINDOW_SECS` | `60` | no | How long before `expires_at` to mark a cached row "renewable."  Tighter for short-lived tokens (OAuth refresh round-trip < 1 s); wider for long-lived ones.  Operator tunes per fleet. |
+
+**Two new metrics:**
+
+- `noetl_secret_refresh_total{outcome}` — counter.  `outcome ∈
+  {triggered, succeeded, failed, stampede_collapsed}`.
+  - `triggered` — refresh decision made.
+  - `succeeded` — refresh ran and the new value landed in the cache.
+  - `failed` — refresh ran but the provider errored.  The cached
+    row is **preserved** (defensive — don't poison the cache on a
+    transient outage; the natural cache miss after `expires_at`
+    re-resolves).
+  - `stampede_collapsed` — concurrent request found a refresh in
+    flight; piggy-backed on it.
+  - `failed` at sustained rate is alert-worthy.
+- `noetl_secret_refresh_duration_seconds` — histogram of refresh
+  wall-clock.  Buckets `[0.05, 0.1, 0.25, 0.5, 1, 2, 5]`.  Observed
+  regardless of outcome.
+
+Per `agents/rules/observability.md` Principle 4: aliases are NOT a
+label (cardinality blowup); per-alias detail rides the
+`secret.refresh` tracing span carrying `execution_id` + `alias` +
+`outcome`.
+
 #### Dynamic short-lived secrets (Phase 6d primitives)
 
 Some providers return secrets the issuer expires on a clock — AWS STS
