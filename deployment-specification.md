@@ -393,6 +393,55 @@ not on the metric.
 | `NOETL_SERVER_REGION` | (empty) | yes for residency-aware deployments | Server's home region (e.g. `us-east-1`).  Used as the fallback when a keychain entry doesn't declare its own `region:`.  Phase 6c (residency enforcement) will additionally compare this against an entry's region to fail-closed on cross-region fetches when `residency: strict`. |
 | `NOETL_SECRET_PROVIDER_TTL_SECONDS` | `0` (no TTL) | no | Phase 6b — TTL for the [`ProviderRegistry`] cache of `(provider_id, region) → Arc<dyn SecretProvider>`.  When set, an entry older than the TTL is rebuilt on next access.  Useful as an operator escape hatch before Phase 6d's dynamic-secret refresh path lands (short-lived AWS STS / Azure IMDS creds expire faster than the registry's process-lifetime default).  Unset or `0` ⇒ cache for process lifetime. |
 
+#### Dynamic short-lived secrets (Phase 6d primitives)
+
+Some providers return secrets the issuer expires on a clock — AWS STS
+bearer tokens (15 min – 12 h), AAD access tokens (1 h default), GCP
+`iamcredentials.generateAccessToken` (1 h default, 12 h max), OAuth2
+access tokens with `expires_in`.  The Phase-3c keychain cache previously
+used a fixed 600 s TTL; caching a token past its `expires_at` means the
+next worker fetch gets a 401 and the playbook step fails.
+
+Phase 6d adds two primitives so the concrete cloud-specific dynamic
+providers can land cleanly in follow-up rounds (6d.1 / 6d.2 / 6d.3):
+
+- `SecretValue.expires_at: Option<DateTime<Utc>>` — issuer-reported
+  expiry; providers that don't know leave it `None`.
+- `secrets::dynamic::effective_cache_ttl(expires_at, default_ttl, now)`
+  returns `CacheFor(secs)` for normal-case secrets, or
+  `SkipCacheAlreadyExpired` when the issuer's deadline is already past
+  (or inside the safety margin).  Honours `min(default_ttl, expires_at
+  - now - safety_margin)`, floored at 5 s.
+
+The cache-write site (`CredentialService::resolve_via_provider`) now
+asks the helper for the cache TTL instead of using
+`KEYCHAIN_CACHE_TTL_SECS` unconditionally.  When the helper returns
+`SkipCacheAlreadyExpired` the resolver logs a WARN, bumps the
+`noetl_secret_cache_skip_total{reason="already_expired"}` counter, and
+returns the freshly-resolved value to the caller without writing the
+cache.
+
+For a `map`-shaped keychain entry that bundles several secrets, the
+effective `expires_at` is the **earliest** of any contributing secret's
+expiry — caching the bundle past the soonest expiry would mean the
+next worker fetch gets a 401 from whichever member already expired.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `KEYCHAIN_CACHE_DYNAMIC_SAFETY_MARGIN_SECS` | `60` | no | How long before the issuer-reported `expires_at` to stop caching.  Wider buffer for high-latency networks; narrower buffer when the operator wants to squeeze more reuse out of short-lived tokens. |
+
+**Two new metrics:**
+
+- `noetl_secret_dynamic_ttl_seconds` — histogram of issuer-reported
+  TTL at resolution time.  Buckets `[60, 300, 900, 3600, 14400,
+  43200]` (1 min / 5 min / 15 min / 1 h / 4 h / 12 h).  Tells operators
+  whether their fleet is hot-pathing through short-lived creds.
+- `noetl_secret_cache_skip_total{reason}` — counter; `reason` is
+  `already_expired` (other reasons may follow in 6d.x rounds).
+
+Concrete dynamic-secret providers (STS / AAD / iamcredentials) ride
+follow-up rounds.
+
 #### Residency policy (Phase 6c)
 
 Phase 6c puts a fail-closed gate in front of the resolver.  A credential
