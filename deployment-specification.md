@@ -315,6 +315,50 @@ exactly one key); the `metadata.version` is carried as the value version.
 | `NOETL_VAULT_KV_MOUNT` | `secret` | no | Default KV v2 mount when a ref omits `<mount>/`. |
 | `NOETL_VAULT_CA_FILE` | — | for `https://` Vault | CA bundle, added as a trust root. |
 
+**AWS Secrets Manager (`provider: aws` / `aws_sm`)** — JSON-over-POST against
+`https://secretsmanager.<region>.amazonaws.com/` action
+`secretsmanager.GetSecretValue`, authenticated with hand-rolled **AWS Signature
+Version 4** signing (no aws-sdk dependency).  A keychain entry references a
+value as `[<region>:]<secret-id>[#<json-key>]` — bare `<secret-id>` returns the
+entire `SecretString`; `#<json-key>` picks a key out of a JSON-encoded secret
+(the common AWS convention for multi-field credentials).  Cloud-only backend
+(like GCP); kind validation is at the unit-test layer.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `AWS_ACCESS_KEY_ID` | — | yes | Access key id for SigV4 signing.  In production this comes from EKS IRSA's temporary credentials (which set all three together). |
+| `AWS_SECRET_ACCESS_KEY` | — | yes | Secret access key; never logged. |
+| `AWS_SESSION_TOKEN` | — | with temp creds | Session token sent as `X-Amz-Security-Token`.  Set by IRSA / `aws sts assume-role`; omit for long-lived IAM-user credentials. |
+| `AWS_REGION` (or `AWS_DEFAULT_REGION`) | — | yes | Default region for the regional endpoint; a `<region>:` prefix on a single ref overrides this. |
+| `NOETL_AWS_SM_ENDPOINT` | — | tests | Override the endpoint host (mock / VPC endpoint).  Production uses the regional default. |
+
+**IRSA follow-up.**  This round consumes the static env triple — which IRSA
+already populates in the pod via its injected credentials.  A direct
+web-identity-token → STS `AssumeRoleWithWebIdentity` exchange (no env-injection
+step) is a clearly-scoped follow-up.
+
+**Azure Key Vault (`provider: azure` / `azure_kv`)** — REST `GET
+https://<vault>.vault.azure.net/secrets/<name>[/<version>]?api-version=7.4`,
+authenticating with an OAuth2 bearer token from the **Azure Instance Metadata
+Service** (IMDS, used by Managed Identity on AKS / VMs) at
+`http://169.254.169.254/metadata/identity/oauth2/token`.  A keychain entry
+references a value as `[<vault>/]<secret-name>[#<version>]` (a bare
+`<secret-name>` uses the default vault; the `.vault.azure.net` suffix is
+appended automatically).  Cloud-only backend.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `AZURE_KEYVAULT_VAULT` | — | when refs omit `<vault>/` | Default vault short name (e.g. `prod-eu`).  The `.vault.azure.net` suffix is added by the provider. |
+| `AZURE_KEYVAULT_TOKEN` | — | tests / mocks | Pre-fetched bearer token used in lieu of IMDS.  Production should leave this unset and rely on Managed Identity. |
+| `NOETL_AZURE_KEYVAULT_DNS_SUFFIX` | `vault.azure.net` | sovereign clouds | DNS suffix for the vault host (`vault.azure.cn` China, `vault.usgovcloudapi.net` US gov). |
+| `NOETL_AZURE_KEYVAULT_API_VERSION` | `7.4` | no | Key Vault REST API version. |
+| `NOETL_AZURE_IMDS_TOKEN_URL` | `http://169.254.169.254/metadata/identity/oauth2/token` | tests | Override the IMDS endpoint for mocks. |
+
+**AAD client-credentials follow-up.**  This round supports IMDS (Managed
+Identity) + a pre-fetched token.  The AAD client-credentials flow (tenant id +
+client id + client secret) is a follow-up — needed only when a workload is
+deployed somewhere IMDS isn't available.
+
 ### Transport security (TLS / mTLS)
 
 Secrets Wallet Phase 4a ([noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61),
