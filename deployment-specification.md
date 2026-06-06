@@ -248,6 +248,45 @@ The envy prefix convention varies by config section:
 | `NOETL_SHARD_COUNT` | `1` | **cluster-wide when sharded** | Phase F R2.  Total shard count for the cluster.  `1` (the default) disables sharding — every replica owns every `execution_id` and `ShardConfig::owns` short-circuits to `true`.  Every replica MUST agree on this value or routing diverges.  When operators raise it to `N > 1` (Phase F R4 cutover), the `NOETL_SHARD_INDEX` per replica must be set in lockstep. |
 | `NOETL_SCHEMA` | `noetl` | no | Postgres schema the server reads from / writes to.  Override only when running multiple NoETL deployments in one DB. |
 
+### Secret providers (keychain resolution)
+
+The keychain resolver fetches a `provider:`-backed credential alias from an
+external secret manager on a credential-store miss (Secrets Wallet Phase 3,
+[noetl/ai-meta#61](https://github.com/noetl/ai-meta/issues/61)).
+`build_secret_provider(provider)` selects the backend by the keychain entry's
+`provider` id; each reads its config from the environment.
+
+**GCP Secret Manager (`provider: gcp`)** — REST `:access` + ambient GKE
+Workload-Identity token.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `GOOGLE_CLOUD_PROJECT` / `GCP_PROJECT` | — | when a `gcp` entry omits its project | Default project for a `gcp` secret ref that isn't a fully-qualified `projects/.../secrets/...` path. |
+| `NOETL_GCP_SM_ENDPOINT` | `https://secretmanager.googleapis.com/v1` | no | Secret Manager base URL.  Override for a mock in tests. |
+| `NOETL_GCP_METADATA_TOKEN_URL` | (GKE metadata server) | no | Workload-Identity token URL.  Override for tests. |
+
+**Kubernetes Secrets (`provider: k8s` / `kubernetes`)** — reads a `Secret`
+object from the in-cluster API server with the pod's ServiceAccount token,
+trusting the cluster CA.  No cloud credentials; the only dependency is the API
+server, so this is the one secret backend fully kind-validatable end-to-end.  A
+keychain entry references a value as `[<namespace>/]<secret>/<key>` (a bare
+`<secret>` requires the Secret to hold exactly one `data` key).
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_K8S_API_URL` | `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT`, else `https://kubernetes.default.svc` | no | API server URL.  In-cluster the `KUBERNETES_SERVICE_*` vars are injected automatically; override only for an out-of-cluster / mock endpoint. |
+| `NOETL_K8S_NAMESPACE` | projected `<sa>/namespace`, else `default` | no | Namespace used when a `k8s` ref omits its own (`<secret>/<key>` form).  In-cluster the projected file supplies the pod's own namespace. |
+| `NOETL_K8S_CA_FILE` | `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` | no | Cluster CA bundle, added as a trust root.  Absent (e.g. an `http://` mock) → system roots. |
+| `NOETL_K8S_TOKEN_FILE` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | no | ServiceAccount bearer token path; re-read per fetch so projected-token rotation is honored. |
+| `NOETL_K8S_TOKEN` | — | no | Inline bearer token override (tests / mock API servers).  Takes precedence over `NOETL_K8S_TOKEN_FILE`. |
+
+**RBAC.** The server's ServiceAccount needs `get` (and `list`) on `secrets` in
+each namespace it resolves from — the default ServiceAccount has none.  The
+deployment manifests in [noetl/ops](https://github.com/noetl/ops) must bind a
+Role granting `secrets: [get, list]` to the server SA before a `provider: k8s`
+keychain entry can resolve.  (Kind validation uses a manually-applied
+`noetl-server-secrets-reader` Role/RoleBinding.)
+
 ### Database (`POSTGRES_*` + `DATABASE_URL`)
 
 | Variable | Default | Required | Why |
