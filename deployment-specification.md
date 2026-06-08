@@ -54,7 +54,7 @@ What the binary expects from its environment to start cleanly:
 
 | Port | Protocol | Purpose | Bind |
 | :-: | :-- | :-- | :-- |
-| `8082` | HTTP | Main API surface — `/api/events`, `/api/commands/*`, `/api/executions/*`, `/api/catalog/*`, `/api/credentials/*`, `/api/keychain/*`, `/api/worker/pool/*`, `/api/runtime/*` (incl. `/api/runtime/shard-info` for the Phase F R3b drift-guard), `/api/vars/*`, `/api/internal/*` | `${NOETL_HOST}:${NOETL_PORT}` (default `0.0.0.0:8082`) |
+| `8082` | HTTP | Main API surface — `/api/events`, `/api/commands/*`, `/api/executions/*`, `/api/catalog/*`, `/api/credentials/*`, `/api/keychain/*`, `/api/worker/pool/*`, `/api/runtime/*` (incl. `/api/runtime/shard-info` for the Phase F R3b drift-guard), `/api/vars/*`, `/api/result/*` (PUT `/{eid}` + GET `/resolve?ref=…`; durable result-store landed v2.58.0 via [noetl/ai-meta#70](https://github.com/noetl/ai-meta/issues/70)), `/api/internal/*` | `${NOETL_HOST}:${NOETL_PORT}` (default `0.0.0.0:8082`) |
 | `8082/metrics` | HTTP | Prometheus scrape endpoint.  Gated by `NOETL_DISABLE_METRICS` | same |
 | `8082/healthz` | HTTP | Liveness probe (returns 200 once Axum is serving) | same |
 | `8082/readyz` | HTTP | Readiness probe (200 only when Postgres + NATS are reachable) | same |
