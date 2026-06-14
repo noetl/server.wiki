@@ -737,6 +737,7 @@ registration.
 | `POSTGRES_MAX_CONNECTIONS` | `10` | no | sqlx pool max.  Phase F R4 sharding will partition this across shards; until then, the math is `replicas × 10 ≤ Postgres max_connections − headroom`.  See `agents/rules/data-access-boundary.md`. |
 | `POSTGRES_MIN_CONNECTIONS` | `1` | no | sqlx pool min — keep at least one connection warm. |
 | `POSTGRES_ACQUIRE_TIMEOUT` | `30` | no | Seconds before a `pool.acquire()` call fails.  Increase only when Postgres is known to be slow under load. |
+| `NOETL_PG_STATEMENT_CACHE_CAPACITY` | `100` (sqlx default) | **set to `0` behind a transaction-mode pooler** | sqlx prepared-statement cache capacity per connection.  Default preserves sqlx's behaviour for direct/session-mode Postgres (kind, a dedicated server).  **Set to `0` when the server connects through a transaction-mode connection pooler** (pgbouncer `pool_mode=transaction` in front of Cloud SQL — the GKE `noetl-demo-19700101` path): named prepared statements live on a backend connection the pooler can hand to another client mid-session, producing `prepared statement "sqlx_s_N" does not exist`.  Capacity `0` switches sqlx to one-shot unnamed statements, safe under transaction pooling.  Added in v3.5.1 (noetl/server#191). |
 
 ### NATS
 
