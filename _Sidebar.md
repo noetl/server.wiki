@@ -8,6 +8,7 @@
 - [Event-sourced execution](event-sourced-execution)
 - [API surface](api-surface)
 - [Runtime shape (compiled + plug-in ring)](runtime-shape)
+- [Cursor / claim loop mode](cursor-loop-mode)
 
 ### Design
 
