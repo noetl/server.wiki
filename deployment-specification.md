@@ -760,10 +760,17 @@ until ops opts in, and the tailer is a no-op without NATS.
 | `NOETL_EVENT_STREAM_POLL_MS` | `500` | no | Sleep between polls when caught up (ms).  A full batch re-polls immediately, so this only governs idle latency. |
 | `NOETL_EVENT_STREAM_DEDUP_SECS` | `120` | no | `noetl_events` stream message-dedup window (s).  Must be ≥ the restart re-scan overlap so a re-published event is collapsed rather than re-delivered.  Applied only when the stream is **created** (existing stream config is left untouched). |
 | `NOETL_EVENT_STREAM_RETENTION_SECS` | `86400` | no | `noetl_events` stream `max_age` (s) at creation.  The projector folds into the durable projection well inside this; during dual-write `noetl.event` remains the source of truth so the stream may age out. |
+| `NOETL_PROJECTOR_OWNS_SNAPSHOT` | `false` | no | **Read-model ownership** ([noetl/ai-meta#103](https://github.com/noetl/ai-meta/issues/103) phase 2b).  When true, the `system/projector` playbook owns `noetl.projection_snapshot`: it folds the `noetl_events` stream and advances each execution's snapshot via `POST /api/internal/projection/advance`, so the orchestrator **stops self-writing** the snapshot in `trigger_orchestrator` and only reads it — making "orchestrator reads the projection" literally true.  **Default off** — the orchestrator self-writes the snapshot exactly as block-b (the OOM fix) does.  Flip on **only once the projector playbook is confirmed running**, otherwise the snapshot stops advancing and *rebuild* cost grows (steady-state orchestrator memory stays bounded by its in-memory cache regardless).  Reversible: turning it back off restores orchestrator self-write at the next trigger.  Added via [noetl/server#204](https://github.com/noetl/server/pull/204). |
 
 **Metrics:** `noetl_event_stream_published_total{event_type}` (counter) +
 `noetl_event_stream_cursor` (gauge — the last `noetl.event.id` published; pair
-with `MAX(id)` for publish lag).
+with `MAX(id)` for publish lag) + `noetl_projection_advanced_total` (counter —
+executions advanced by the projector).
+
+**Endpoint:** `POST /api/internal/projection/advance` (service-account gated,
+like the rest of `/api/internal/*`) — body `{"execution_ids": [..]}`; recomputes
++ saves `projection_snapshot` per execution.  The projector playbook is its only
+caller.
 
 The producer is the server-side half of the CQRS write path; the system-pool
 consumer API (`/api/internal/outbox/{claim,mark-published,mark-failed,pending-count}` +
