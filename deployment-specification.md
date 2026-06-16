@@ -739,14 +739,34 @@ registration.
 | `POSTGRES_ACQUIRE_TIMEOUT` | `30` | no | Seconds before a `pool.acquire()` call fails.  Increase only when Postgres is known to be slow under load. |
 | `NOETL_PG_STATEMENT_CACHE_CAPACITY` | `100` (sqlx default) | **set to `0` behind a transaction-mode pooler** | sqlx prepared-statement cache capacity per connection.  Default preserves sqlx's behaviour for direct/session-mode Postgres (kind, a dedicated server).  **Set to `0` when the server connects through a transaction-mode connection pooler** (pgbouncer `pool_mode=transaction` in front of Cloud SQL — the GKE `noetl-demo-19700101` path): named prepared statements live on a backend connection the pooler can hand to another client mid-session, producing `prepared statement "sqlx_s_N" does not exist`.  Capacity `0` switches sqlx to one-shot unnamed statements, safe under transaction pooling.  Added in v3.5.1 (noetl/server#191). |
 
-### CQRS write path (`NOETL_EVENT_OUTBOX_*`)
+### CQRS write path (`NOETL_EVENT_STREAM_*`)
+
+The CQRS write-path **producer** ([noetl/ai-meta#103](https://github.com/noetl/ai-meta/issues/103)
+phase 2a) is a background **tailer**: it reads committed `noetl.event` rows by a
+persisted cursor (`noetl.stream_cursor`) and batch-publishes them onto the
+`noetl_events` JetStream stream (`Nats-Msg-Id = event_id` for dedup) for the
+`system/projector` playbook (phase 2b) to fold into the read model.  It is *not*
+a DB trigger — a trigger welds the producer to Postgres internals and doesn't
+travel across a storage-type change; the tailer is ordinary application code, and
+at the 2d cutover (worker publishes to JetStream directly) it is simply deleted —
+the same stream, no downstream change.  **Default off**: landing publishes nothing
+until ops opts in, and the tailer is a no-op without NATS.
 
 | Variable | Default | Required | Why |
 | :-- | :-- | :-: | :-- |
-| `NOETL_EVENT_OUTBOX_ENABLED` | `false` | no | Gates the `noetl.event` → `noetl.outbox` transactional-outbox producer (the CQRS write-path bridge, [noetl/ai-meta#103](https://github.com/noetl/ai-meta/issues/103) phase 2a).  When truthy (`true`/`1`/`yes`/`on`), startup creates the `trg_event_to_outbox` `AFTER INSERT … FOR EACH ROW` trigger, so every inserted event is mirrored into `noetl.outbox` (PENDING, JSON payload, subject `noetl.events.<type>`) in the **same transaction** for the `system/outbox_publisher` + `system/projector` pool to drain.  **Default off**: the fold function `noetl.event_to_outbox()` is always (re)created but inert, so leaving this unset is a no-op — the production write path is unchanged.  Enabling it is a *second synchronous write per event* (the temporary dual-write cost of the CQRS migration, removed at the 2d cutover when the worker publishes to JetStream and the projector batch-writes `noetl.event`).  Toggling back to `false` **drops** the trigger at next startup — a live kill-switch, no schema migration.  Added via [noetl/server#201](https://github.com/noetl/server/pull/201) (release version stamped on merge). |
+| `NOETL_EVENT_STREAM_ENABLED` | `false` | no | Master gate for the event-log → JetStream tailer.  Off → the task is not spawned (no-op; production write path unchanged).  Truthy (`true`/`1`/`yes`/`on`) → ensures the `noetl_events` stream + `noetl.stream_cursor` and starts publishing.  Added via [noetl/server#202](https://github.com/noetl/server/pull/202) (release version stamped on merge). |
+| `NOETL_EVENT_STREAM_BACKFILL` | `false` | no | On **first** enable (no persisted cursor), `false` starts the cursor at `MAX(noetl.event.id)` — tail new events only, no history replay.  `true` starts at `0` to replay the whole event history into the stream (one-time backfill).  Ignored once the cursor row exists. |
+| `NOETL_EVENT_STREAM_BATCH` | `500` | no | Max events published per poll.  Larger drains backlog faster at the cost of a bigger per-poll DB read + publish burst. |
+| `NOETL_EVENT_STREAM_POLL_MS` | `500` | no | Sleep between polls when caught up (ms).  A full batch re-polls immediately, so this only governs idle latency. |
+| `NOETL_EVENT_STREAM_DEDUP_SECS` | `120` | no | `noetl_events` stream message-dedup window (s).  Must be ≥ the restart re-scan overlap so a re-published event is collapsed rather than re-delivered.  Applied only when the stream is **created** (existing stream config is left untouched). |
+| `NOETL_EVENT_STREAM_RETENTION_SECS` | `86400` | no | `noetl_events` stream `max_age` (s) at creation.  The projector folds into the durable projection well inside this; during dual-write `noetl.event` remains the source of truth so the stream may age out. |
 
-The producer is the server-side half of the CQRS write path; the consumer
-(`/api/internal/outbox/{claim,mark-published,mark-failed,pending-count}` +
+**Metrics:** `noetl_event_stream_published_total{event_type}` (counter) +
+`noetl_event_stream_cursor` (gauge — the last `noetl.event.id` published; pair
+with `MAX(id)` for publish lag).
+
+The producer is the server-side half of the CQRS write path; the system-pool
+consumer API (`/api/internal/outbox/{claim,mark-published,mark-failed,pending-count}` +
 `/api/internal/events/project`) already ships.  See
 [`data-access-boundary.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/data-access-boundary.md)
 for the system-pool boundary and the
