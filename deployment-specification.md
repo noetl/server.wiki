@@ -739,6 +739,20 @@ registration.
 | `POSTGRES_ACQUIRE_TIMEOUT` | `30` | no | Seconds before a `pool.acquire()` call fails.  Increase only when Postgres is known to be slow under load. |
 | `NOETL_PG_STATEMENT_CACHE_CAPACITY` | `100` (sqlx default) | **set to `0` behind a transaction-mode pooler** | sqlx prepared-statement cache capacity per connection.  Default preserves sqlx's behaviour for direct/session-mode Postgres (kind, a dedicated server).  **Set to `0` when the server connects through a transaction-mode connection pooler** (pgbouncer `pool_mode=transaction` in front of Cloud SQL — the GKE `noetl-demo-19700101` path): named prepared statements live on a backend connection the pooler can hand to another client mid-session, producing `prepared statement "sqlx_s_N" does not exist`.  Capacity `0` switches sqlx to one-shot unnamed statements, safe under transaction pooling.  Added in v3.5.1 (noetl/server#191). |
 
+### CQRS write path (`NOETL_EVENT_OUTBOX_*`)
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_EVENT_OUTBOX_ENABLED` | `false` | no | Gates the `noetl.event` → `noetl.outbox` transactional-outbox producer (the CQRS write-path bridge, [noetl/ai-meta#103](https://github.com/noetl/ai-meta/issues/103) phase 2a).  When truthy (`true`/`1`/`yes`/`on`), startup creates the `trg_event_to_outbox` `AFTER INSERT … FOR EACH ROW` trigger, so every inserted event is mirrored into `noetl.outbox` (PENDING, JSON payload, subject `noetl.events.<type>`) in the **same transaction** for the `system/outbox_publisher` + `system/projector` pool to drain.  **Default off**: the fold function `noetl.event_to_outbox()` is always (re)created but inert, so leaving this unset is a no-op — the production write path is unchanged.  Enabling it is a *second synchronous write per event* (the temporary dual-write cost of the CQRS migration, removed at the 2d cutover when the worker publishes to JetStream and the projector batch-writes `noetl.event`).  Toggling back to `false` **drops** the trigger at next startup — a live kill-switch, no schema migration.  Added via [noetl/server#201](https://github.com/noetl/server/pull/201) (release version stamped on merge). |
+
+The producer is the server-side half of the CQRS write path; the consumer
+(`/api/internal/outbox/{claim,mark-published,mark-failed,pending-count}` +
+`/api/internal/events/project`) already ships.  See
+[`data-access-boundary.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/data-access-boundary.md)
+for the system-pool boundary and the
+[Orchestrator-Scaling umbrella design note](https://github.com/noetl/ai-meta/wiki/Umbrella-Orchestrator-Scaling#design-note--cqrs-event-log--batched-projection)
+for the full sequence.
+
 ### NATS
 
 | Variable | Default | Required | Why |
