@@ -262,6 +262,31 @@ The envy prefix convention varies by config section:
 | `NOETL_TLS_KEY` | — | with `NOETL_TLS_CERT` | PEM private-key path for `NOETL_TLS_CERT` (PKCS#8 / PKCS#1 / SEC1).  Never logged. |
 | `NOETL_TLS_CLIENT_CA` | — | for mTLS | PEM CA-bundle path.  When set (cert+key already on), the listener **requires + verifies client certs (mTLS)** against this CA.  Absent → server-only TLS (any client).  Enables the authenticated worker↔server credential channel (Secrets Wallet Phase 4). |
 
+### Authentication (`/api/auth/*` fast-path + JWT verification)
+
+The synchronous auth handlers (`POST /api/auth/session/validate`,
+`/api/auth/login`, `/api/auth/check-playbook-access`) run the auth
+playbooks' logic **in-process** against the `pg_auth` credential's auth
+Postgres.  They are inert unless the gateway opts in — the gateway,
+not the server, reads `NOETL_AUTH_SYNC` / `NOETL_AUTHZ_SYNC` and only
+then calls these routes.  The server-side gate below is
+`NOETL_AUTH_VERIFY_SIGNATURE`, which hardens the login token check.
+
+| Variable | Default | Required | Purpose |
+| :-- | :-- | :-- | :-- |
+| `NOETL_AUTH_VERIFY_SIGNATURE` | `off` | no | **Auth0 ID-token RS256 signature verification** ([noetl/ai-meta#169](https://github.com/noetl/ai-meta/issues/169)), shipped dark.  Tri-state: `off` (default — verification never runs; the `POST /api/auth/login` decision is byte-identical to the historical claims-only decode), `shadow`/`log` (verification runs and is logged + metered via `noetl_auth_jwt_verify_total{mode="shadow"}`, but a would-reject token **still logs in** — the canary-observation lever), `enforce`/`true`/`1` (a token that fails signature or a standard claim is **rejected** with the same `token_error` envelope a bad claims-decode returns).  When `off` there is no new failure mode and no dependency on the JWKS endpoint.  **Roll out canary-style: `shadow` until `noetl_auth_jwt_verify_total` reads success-only for live traffic, then `enforce`; revert is one variable.** Only the login path decodes a JWT — validate/check-access take an opaque NoETL session token, so they are unaffected. |
+| `NOETL_AUTH0_DOMAIN` | — (request-supplied) | no | Fallback Auth0 tenant domain used to derive the issuer (`https://<domain>/`) and JWKS URL (`https://<domain>/.well-known/jwks.json`) when a login request omits `auth0_domain`.  Prod requests already carry the domain (the gateway defaults it to `mestumre-development.us.auth0.com`), so this is a safety net.  Only consulted when `NOETL_AUTH_VERIFY_SIGNATURE` is `shadow`/`enforce`. |
+| `NOETL_AUTH0_AUDIENCE` | — (not enforced) | no | Comma-separated allowed token audiences.  **Unset ⇒ the `aud` claim is NOT enforced** (signature + `iss` + `exp` + `nbf` still are).  The Muno SPA requests an Auth0 ID token with **no** `audience` param, so the token's `aud` is the SPA **client_id** (a deployment secret, deliberately not hard-coded here).  Set this to that client_id — confirmed from `shadow`-mode logs — to also pin the audience.  Only consulted under `shadow`/`enforce`. |
+| `NOETL_AUTH_JWT_LEEWAY_SECS` | `60` | no | Clock-skew leeway (seconds) applied to `exp` / `nbf` during signature verification. |
+| `NOETL_AUTH_JWKS_TTL_SECS` | `600` | no | JWKS cache TTL (seconds).  A token whose `kid` is not in the cached JWKS forces an immediate refresh regardless of TTL, so Auth0 key rotation is transparent.  Cache events are metered via `noetl_auth_jwks_total{event="cache_hit"\|"cache_miss"\|"unknown_kid_refresh"}`. |
+
+Observability: `noetl_auth_jwt_verify_total{mode,outcome}` (outcome ∈
+`success` / `bad_signature` / `bad_claims` / `unknown_kid` /
+`malformed` / `jwks_unavailable` / `no_domain`) and
+`noetl_auth_jwks_total{event}`.  Rejection reasons are logged at WARN
+with a fixed error taxonomy — **never** the token, key, or claim
+values.
+
 ### Secret providers (keychain resolution)
 
 The keychain resolver fetches a `provider:`-backed credential alias from an
