@@ -824,6 +824,42 @@ for the system-pool boundary and the
 [Orchestrator-Scaling umbrella design note](https://github.com/noetl/ai-meta/wiki/Umbrella-Orchestrator-Scaling#design-note--cqrs-event-log--batched-projection)
 for the full sequence.
 
+### Command bus — NATS or EHDB ([noetl/ai-meta#194](https://github.com/noetl/ai-meta/issues/194) L1 T4)
+
+> **This is live in production.** Since **2026-07-27** the shastaratech prod
+> cluster runs `NOETL_COMMAND_BUS=ehdb` — the server publishes command
+> notifications to the EHDB command-bus writer instead of NATS
+> (`NATS_pub=0` measured across the flip). NATS is still installed as the
+> rollback path; deleting it (T5) is a separate, irreversible approval.
+
+The server is the **producer** side of the bus. It is not in the delivery path
+either way: in `ehdb` mode it appends the command notification to the owning
+shard's writer via `PublishRouter`, and the writer owns delivery to whichever
+worker claims it.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_COMMAND_BUS` | `nats` | no | Transport selector: `nats` (default) / `ehdb` (publish to the shard writer) / `shadow` (publish to **both**; NATS stays authoritative and EHDB is mirrored, which is how the 0-divergence parity gate is run before a flip). Read **once at process start**. |
+| `NOETL_COMMAND_SHARD_COUNT` | `1` | no | Shard modulus for the **command bus**. **Must match every worker's value.** Distinct from the #166 state/event sharding axis (`NOETL_RESULT_SHARD_COUNT` and the separate event stream) — collapsing this to `1` on prod left #166 state sharding untouched ([#202](https://github.com/noetl/ai-meta/issues/202)). |
+| `NOETL_COMMAND_BUS_WRITER_ADDRS` | — | in `ehdb`/`shadow` mode | `shard@host:port,…` — the writers' **ingest** addresses. `PublishRouter` keeps one client per shard and **errors on a missing shard**, so every shard in the modulus needs an entry. Use DNS names (`noetl-cmdbus-writer.noetl.svc.cluster.local`), never IP literals — resolution happens at connect time. |
+
+**Ordering note (why v3.58.1 exists).** The server used to assign each feed
+record's sort key from the command's snowflake `event_id`. Snowflake ids are
+sparse, so under concurrent publish a lower id could reach the single writer
+after a higher one, land below the follower cursor, and be dropped from the
+feed silently — with `lag=0`, because the lag metric is cursor-relative. The
+fix moves key assignment to the **writer**
+([noetl/ehdb#300](https://github.com/noetl/ehdb/pull/300)); the server's
+publish path is byte-identical, and v3.58.1 simply re-pins ehdb. See
+[noetl/ai-meta#203](https://github.com/noetl/ai-meta/issues/203).
+
+**Rollback** is a single env flip back to `nats` on the server and every
+worker pool, valid for as long as NATS remains installed.
+
+Full cutover procedure, the three-round prod execution log, and the T5
+checklist:
+[ehdb wiki — Runbook: L1 Command-Bus Cutover](https://github.com/noetl/ehdb/wiki/Runbook-L1-Command-Bus-Cutover).
+
 ### NATS
 
 | Variable | Default | Required | Why |
