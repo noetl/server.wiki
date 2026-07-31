@@ -826,11 +826,18 @@ for the full sequence.
 
 ### Command bus — NATS or EHDB ([noetl/ai-meta#194](https://github.com/noetl/ai-meta/issues/194) L1 T4)
 
-> **This is live in production.** Since **2026-07-27** the shastaratech prod
-> cluster runs `NOETL_COMMAND_BUS=ehdb` — the server publishes command
-> notifications to the EHDB command-bus writer instead of NATS
-> (`NATS_pub=0` measured across the flip). NATS is still installed as the
-> rollback path; deleting it (T5) is a separate, irreversible approval.
+> **This is live in production, and since 2026-07-30 it is faster than NATS.**
+> Since **2026-07-27** the shastaratech prod cluster runs
+> `NOETL_COMMAND_BUS=ehdb` — the server publishes command notifications to the
+> EHDB command-bus writer instead of NATS (`NATS_pub=0` measured across the
+> flip). On **2026-07-30** prod moved to **v3.58.3** (worker **v5.81.3**, ehdb
+> `86a24f9`) and dispatch `command.issued → command.claimed` measured **p50
+> 138.5 ms / p95 156.4 / p99 181.0** (n=60, unsaturated) against the **338 ms**
+> NATS baseline — **~2.4× faster than NATS**
+> ([noetl/ai-meta#205](https://github.com/noetl/ai-meta/issues/205), closed).
+> NATS is still installed as the rollback path; deleting it (T5) is a separate,
+> irreversible approval, now gated on the user pool's EHDB-lag autoscaler
+> ([noetl/ai-meta#210](https://github.com/noetl/ai-meta/issues/210)).
 
 The server is the **producer** side of the bus. It is not in the delivery path
 either way: in `ehdb` mode it appends the command notification to the owning
@@ -853,10 +860,37 @@ fix moves key assignment to the **writer**
 publish path is byte-identical, and v3.58.1 simply re-pins ehdb. See
 [noetl/ai-meta#203](https://github.com/noetl/ai-meta/issues/203).
 
+**Publish path — why v3.58.3 exists.** Two changes, both on the producer side,
+both prod-validated 2026-07-30:
+
+- **Pipelined publish** ([server#289](https://github.com/noetl/server/pull/289)).
+  The publish client used to hold **one mutex across the whole round trip** to
+  the writer, so concurrent publishes serialised behind each other and queued
+  `concurrency × writer-fsync` — 282 ms at 64 in-flight publishers. Paired with
+  the engine-side group commit + off-lock `fsync`
+  ([noetl/ehdb#301](https://github.com/noetl/ehdb/pull/301)), bus-level p50 went
+  **281 ms → 6.7 ms** on the loopback harness and prod end-to-end dispatch p50
+  went **285–557 ms → 138.5 ms**. Note this was *not* the poll-claim interval
+  (claim delivery measures 16–33 µs, flat) and *not* the #203 key assignment —
+  both were ruled out by per-hop attribution before the fix was written.
+- **Publish retry across a writer restart**
+  ([server#290](https://github.com/noetl/server/pull/290)).
+  `EhdbCommandPublisher` holds live sockets; a writer pod going away broke the
+  first publish that used one, losing **exactly one command per restart** —
+  `command.issued` durable in the event log, nothing on the bus, HTTP 500 to
+  the caller, and the symptom looked identical to the #203 loss class. The fix
+  redials and retries (3 attempts, 250 ms apart); a retry can only duplicate,
+  and duplicate delivery is already what `ack_wait` produces.
+  **Known gap:** 3 × 250 ms does not span a ~2.7 s pod restart — prod saw 2 ×
+  HTTP 500 during the writer's absence. Fail-closed (the caller is told;
+  nothing is silently lost), widened to a 10 s wall-clock deadline in
+  [server#291](https://github.com/noetl/server/pull/291), **open / held for
+  review**.
+
 **Rollback** is a single env flip back to `nats` on the server and every
 worker pool, valid for as long as NATS remains installed.
 
-Full cutover procedure, the three-round prod execution log, and the T5
+Full cutover procedure, the four-round prod execution log, and the T5
 checklist:
 [ehdb wiki — Runbook: L1 Command-Bus Cutover](https://github.com/noetl/ehdb/wiki/Runbook-L1-Command-Bus-Cutover).
 
