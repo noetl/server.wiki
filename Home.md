@@ -1,5 +1,11 @@
 # noetl-server
 
+> **NATS is fully removed from noetl-server (2026-08-01).** No NATS client,
+> publisher or KV; commands and events ride the EHDB bus. See
+> [deployment-specification](deployment-specification) and
+> [noetl/ai-meta#220](https://github.com/noetl/ai-meta/issues/220).
+
+
 The async Rust **control plane** for distributed NoETL orchestration.  Axum + sqlx + PostgreSQL + NATS JetStream.
 
 ## What this crate is

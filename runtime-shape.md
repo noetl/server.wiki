@@ -1,5 +1,13 @@
 # Runtime shape — compiled core and plug-in ring
 
+> **NATS is fully removed (2026-08-01).** Everything below that describes NATS
+> subjects, JetStream streams or KV buckets is **historical**. Commands and
+> events ride the EHDB bus; see
+> [deployment-specification](deployment-specification) for the current shape and
+> [noetl/ai-meta#220](https://github.com/noetl/ai-meta/issues/220) for what was
+> removed.
+
+
 **Status:** Design proposal — tracked under
 [noetl/ai-meta#45][issue-45] (compiled rewrite) and
 [noetl/ai-meta#46][issue-46] (system pool + WASM plug-ins).  Not

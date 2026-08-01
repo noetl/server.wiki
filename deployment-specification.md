@@ -1,5 +1,19 @@
 # Deployment Specification
 
+> **NATS is fully removed from this binary (2026-08-01).**
+> There is no NATS client, publisher or KV. Commands and events ride the **EHDB
+> bus**: `NOETL_COMMAND_BUS=ehdb` + `NOETL_COMMAND_BUS_WRITER_ADDRS`, and
+> `NOETL_EVENT_BUS=ehdb` + `NOETL_EVENT_BUS_WRITER_ADDRS`. `NOETL_NATS_URL` and
+> `NOETL_REPLICA_COHERENCE=nats_kv` no longer exist; selecting `nats` on either
+> bus logs an explicit "not delivered" / "no transport" rather than silently
+> doing nothing. `GET /api/health` reports `"nats":"removed"` — a constant, kept
+> so existing scrapers do not break on a missing key.
+> The only path back is the DR IaC in
+> [`playbooks/211-t3-events-migration/nats-dr/`](https://github.com/noetl/ai-meta/tree/main/playbooks/211-t3-events-migration/nats-dr).
+> See [noetl/ai-meta#212](https://github.com/noetl/ai-meta/issues/212) and
+> [#220](https://github.com/noetl/ai-meta/issues/220).
+
+
 This page is the durable reference for **deploying noetl-server**
 into any environment.  It covers the runtime contract the binary
 expects, the resources it consumes, the network surface it
@@ -36,9 +50,11 @@ What the binary expects from its environment to start cleanly:
 
 1. **Postgres reachable** at `${POSTGRES_HOST}:${POSTGRES_PORT}`
    with the noetl schema migrated.  See [Database](#database).
-2. **NATS reachable** at `${NATS_URL}` (optional but strongly
-   recommended; without it the server runs in degraded mode and
-   doesn't publish command notifications).
+2. **EHDB command-bus writer reachable** at
+   `${NOETL_COMMAND_BUS_WRITER_ADDRS}` (ingest `:9100`) and the events writer at
+   `${NOETL_EVENT_BUS_WRITER_ADDRS}` (ingest `:9103`). Without them the server
+   cannot dispatch commands or publish events — the publish path reports "no
+   transport" and falls back to synchronous `noetl.event` INSERTs.
 3. **Encryption key** present in `NOETL_ENCRYPTION_KEY` — required
    to decrypt credentials at rest.  Absent → credential routes
    return 500.
@@ -57,7 +73,7 @@ What the binary expects from its environment to start cleanly:
 | `8082` | HTTP | Main API surface — `/api/events`, `/api/commands/*`, `/api/executions/*`, `/api/catalog/*`, `/api/credentials/*`, `/api/keychain/*`, `/api/worker/pool/*`, `/api/runtime/*` (incl. `/api/runtime/shard-info` for the Phase F R3b drift-guard), `/api/vars/*`, `/api/result/*` (PUT `/{eid}` + GET `/resolve?ref=…`; durable result-store landed v2.58.0 via [noetl/ai-meta#70](https://github.com/noetl/ai-meta/issues/70)), `/api/internal/*` | `${NOETL_HOST}:${NOETL_PORT}` (default `0.0.0.0:8082`) |
 | `8082/metrics` | HTTP | Prometheus scrape endpoint.  Gated by `NOETL_DISABLE_METRICS` | same |
 | `8082/healthz` | HTTP | Liveness probe (returns 200 once Axum is serving) | same |
-| `8082/readyz` | HTTP | Readiness probe (200 only when Postgres + NATS are reachable) | same |
+| `8082/readyz` | HTTP | Readiness probe (200 only when Postgres is reachable) | same |
 
 The metrics + health endpoints share the same port as the API
 intentionally so the LB only routes one port per replica.
@@ -67,7 +83,8 @@ intentionally so the LB only routes one port per replica.
 | Target | Protocol | Why |
 | :-- | :-- | :-- |
 | PostgreSQL | TCP 5432 (default) | Event log, command queue, catalog, credentials, runtime registration.  See [Data Access Boundary](https://github.com/noetl/ai-meta/wiki/Data-Access-Boundary). |
-| NATS JetStream | TCP 4222 (default) | Publish command notifications to `noetl.commands.{system\|shared}.<execution_id>`.  Workers consume from these subjects. |
+| EHDB command bus | TCP 9100 (writer ingest) | Publish command notifications routed by subject `commands.<pool>.shard.<n>`.  Workers claim them from the writer's coordinator on `:9101`. |
+| EHDB events bus | TCP 9103 (writer ingest) | Publish every `noetl.event` payload.  The materializers claim from named groups on `:9104`; the gateway reads the broadcast face on `:9105`. |
 
 The server does **not** call out to gateway, worker, or any
 third-party API.  All third-party traffic flows through workers.
@@ -95,9 +112,11 @@ Phase F (sharding) scales this horizontally — see
 | Readiness | `/readyz` | 5s | 5s | 3 | Removed from Service endpoints |
 | Startup | `/healthz` | — | 5s | 30 | Gives the bin 150s to come up before liveness kicks in |
 
-`/readyz` checks Postgres + NATS reachability; the LB takes the
-replica out of rotation while it's not ready instead of restarting
-the pod (NATS hiccups don't need pod restarts).
+`/readyz` checks Postgres reachability; the LB takes the replica out of
+rotation while it's not ready instead of restarting the pod.  The EHDB writer
+is deliberately **not** in the readiness gate: its publish path retries across
+a writer pod restart (a ~10 s window, [noetl/ai-meta#208](https://github.com/noetl/ai-meta/issues/208)),
+so a rolling writer should not pull the whole control plane out of rotation.
 
 **mTLS caveat.** When `NOETL_TLS_CLIENT_CA` is set (mTLS), an
 HTTP(S) `httpGet` probe **cannot** pass — Kubernetes probes don't
@@ -232,7 +251,6 @@ The envy prefix convention varies by config section:
 
 - **`NOETL_*`** — main app config (`src/config/app.rs`).
 - **`POSTGRES_*`** — DB config (`src/config/database.rs`).
-- **`NATS_*`** — NATS connection (used directly in `src/main.rs`).
 - A few unprefixed vars (`DATABASE_URL`, `HOSTNAME`) for
   compatibility with standard tooling.
 
@@ -772,13 +790,13 @@ registration.
 The CQRS write-path **producer** ([noetl/ai-meta#103](https://github.com/noetl/ai-meta/issues/103)
 phase 2a) is a background **tailer**: it reads committed `noetl.event` rows by a
 persisted cursor (`noetl.stream_cursor`) and batch-publishes them onto the
-`noetl_events` JetStream stream (`Nats-Msg-Id = event_id` for dedup) for the
+`noetl_events` stream — **this tailer has been removed**; events publish through the EHDB events bus.  Historical note only, for the
 `system/projector` playbook (phase 2b) to fold into the read model.  It is *not*
 a DB trigger — a trigger welds the producer to Postgres internals and doesn't
 travel across a storage-type change; the tailer is ordinary application code, and
 at the 2d cutover (worker publishes to JetStream directly) it is simply deleted —
 the same stream, no downstream change.  **Default off**: landing publishes nothing
-until ops opts in, and the tailer is a no-op without NATS.
+until ops opts in.  **Removed in the NATS cleanup** — see the banner at the top of this page.
 
 | Variable | Default | Required | Why |
 | :-- | :-- | :-: | :-- |
@@ -790,7 +808,7 @@ until ops opts in, and the tailer is a no-op without NATS.
 | `NOETL_EVENT_STREAM_RETENTION_SECS` | `86400` | no | `noetl_events` stream `max_age` (s) at creation.  The projector folds into the durable projection well inside this; during dual-write `noetl.event` remains the source of truth so the stream may age out. |
 | `NOETL_PROJECTOR_OWNS_SNAPSHOT` | `false` | no | **Read-model ownership** ([noetl/ai-meta#103](https://github.com/noetl/ai-meta/issues/103) phase 2b).  When true, the `system/projector` playbook owns `noetl.projection_snapshot`: it folds the `noetl_events` stream and advances each execution's snapshot via `POST /api/internal/projection/advance`, so the orchestrator **stops self-writing** the snapshot in `trigger_orchestrator` and only reads it — making "orchestrator reads the projection" literally true.  **Default off** — the orchestrator self-writes the snapshot exactly as block-b (the OOM fix) does.  Flip on **only once the projector playbook is confirmed running**, otherwise the snapshot stops advancing and *rebuild* cost grows (steady-state orchestrator memory stays bounded by its in-memory cache regardless).  Reversible: turning it back off restores orchestrator self-write at the next trigger.  Added via [noetl/server#204](https://github.com/noetl/server/pull/204). |
 | `NOETL_EVENT_INGEST_PUBLISH_ONLY` | `false` | no | **The CQRS write-path cutover gate** ([noetl/ai-meta#103](https://github.com/noetl/ai-meta/issues/103) phase 2d-3).  Off → the server writes `noetl.event` **synchronously** (today's behavior; every one of the ~15 producer sites + the 2 `ExecutionService` cancel/finalize sites INSERTs through the `emit_event` chokepoint).  Truthy → the server writes **zero** `noetl.event` rows and instead **publishes** each event to the `noetl_events` JetStream stream; the worker-side **materializer** (system pool, `NOETL_MATERIALIZER_ENABLED`) becomes the **sole** `noetl.event` writer, acking each batch only after a durable insert (ack-after-materialize, no loss).  Available v3.29.0+; the last synchronous writers (cancel/finalize) joined the chokepoint in **v3.29.3** ([noetl/server#240](https://github.com/noetl/server/pull/240)) — the server is a complete non-writer under the gate.  **Default off in every environment; flipping it on is a staged operator decision.** Because materializer availability becomes load-bearing under the gate, flip only behind the materializer-lag alerts (see the ops wiki [Production monitoring (GMP)](https://github.com/noetl/ops/wiki/monitoring-gmp) + the flip runbook [`noetl-cqrs-publish-only-flip.md`](https://github.com/noetl/ops/blob/main/runbooks/noetl-cqrs-publish-only-flip.md)).  **Revert is one command** — set back to `false` and the server resumes synchronous INSERTs immediately; in-flight published events drain idempotently (`ON CONFLICT`).  Confirming metric `noetl_event_ingest_published_total{event_type}` advances only while the gate is on.  The prod (GKE) roll-forward manifest pins this `false` explicitly. |
-| `NOETL_REPLICA_COHERENCE` | `local` | no | **Multi-replica coherence for the off-server drive's per-execution watermark + descriptor** ([noetl/ai-meta#115](https://github.com/noetl/ai-meta/issues/115) program-scale / [noetl/ai-meta#107](https://github.com/noetl/ai-meta/issues/107)).  The off-server drive keys two execution-scoped facts off in-memory `AppState` maps — the `ChainHeads` `prev_event_id` watermark (the link the `emit_events` chokepoint stamps) and the `ExecDescriptor` (catalog_id + routing + terminal, seeded at `playbook_started`).  Both are **single-replica-local**: they live on whichever replica handled the execution's first event.  `local` (default) → the maps are pure in-process state (today's behavior; **correct for a single replica**).  `nats_kv` → the maps are backed by two JetStream **KV buckets** (`noetl_chain_heads`, `noetl_exec_descriptors`) so any replica resolves the same value: the head advance is a **compare-and-swap** (so concurrent emits for one execution serialise into a single chain) and the descriptor is a CAS read-modify-write (so a `seed` + a `mark_terminal` from different replicas merge).  The in-process maps stay a **write-through cache + degraded-mode fallback** — KV unreachable / `local` → bit-identical to today.  Requires a connected NATS (`NOETL_NATS_URL`); with no NATS it transparently degrades to `local`.  Proof metric `noetl_replica_coherence_total{structure,op,outcome}` — the load-bearing series is `outcome="kv_remote_hit"` (a head/descriptor another replica seeded, resolved from KV instead of a server-built cold fallback).  **Default `local` in every environment; prod stays single-replica for the off-server stack.**  This is the multi-replica **data**-coherence layer; full multi-replica completion additionally needs **execution-affinity** (single-owner write ordering — concurrent cross-replica emits otherwise fork the chain), which is staged.  Available v3.38.0+ ([noetl/server#251](https://github.com/noetl/server/pull/251)).  **Revert is one variable** — set back to `local` (or unset) and the maps are pure in-process state again. |
+| `NOETL_REPLICA_COHERENCE` | `local` | no | **Local-only since the NATS removal.** The `nats_kv` mode backed the off-server drive's per-execution watermark + descriptor on two JetStream KV buckets so 2+ replicas resolved the same value ([noetl/ai-meta#115](https://github.com/noetl/ai-meta/issues/115)); that backing went with NATS and the variant no longer exists. The maps are pure in-process state, which is correct for the single replica prod runs. The seam is kept in `src/coherence.rs` — every read returns `Unavailable` ("no shared store; use your local map") and the `Hit`/`Miss`/`Unavailable` distinction is preserved because live call sites in `state.rs` branch on it. A future multi-replica backing belongs on an EHDB L0 KV dataset over the writer's KV face (`:9107`), the same store the gateway moved its buckets onto ([noetl/ai-meta#214](https://github.com/noetl/ai-meta/issues/214)). |
 | `NOETL_RESULT_URI_ACCEPT` | `false` | no | **Shadow-accept the canonical result URI** ([noetl/ai-meta#104](https://github.com/noetl/ai-meta/issues/104) Phase A — Event-WAL + derivable result storage).  The worker stamps the stable logical Resource Locator `reference.uri = noetl://<tenant>/<project>/results/<eid>/<step>/<frame>/<row>/<attempt>` additively on over-budget references (#104 R02b), but nothing on the server consumes it — the resolve path still keys off the legacy server-minted `reference.ref` (`noetl://execution/<eid>/result/<name>/<id>`).  `false` (default) → the canonical URI is ignored exactly as today; **byte-identical no-op**.  Truthy → when an event's `result` carries a `reference.uri`, the server parses + validates it via the shared `noetl_tools::locator` (accepting **both** the canonical logical locator and the legacy execution ref) and records `noetl_result_uri_accept_total{outcome}` (`canonical` / `legacy` / `malformed`).  A **malformed** URI is logged (WARN, with `execution_id`) + counted but **never fails the event** — Phase A introduces no new failure path, does not yet resolve by the URI (Phase C), and does not write the Feather tier (Phase B).  The URI is already persisted in the `reference` JSON (the worker stamped it); this flag adds acceptance + validation, **not storage** — no schema change.  The accept hook runs on the shared `normalize_event_to_row` chokepoint, so under `NOETL_EVENT_INGEST_PUBLISH_ONLY` both the publish pass and the materializer pass accept the same event (the shadow counter advances twice; harmless).  Available v3.40.0+ ([noetl/server#260](https://github.com/noetl/server/pull/260)).  **Default `false` in every environment; flipping it on is an opt-in, reversible shadow step.**  **Revert is one variable** — set back to `false` (or unset) and the canonical URI is ignored again. |
 | `NOETL_OBJECT_STORE_BACKEND` | (unset → Postgres) | no | **Result object-store backend selector** ([noetl/ai-meta#104](https://github.com/noetl/ai-meta/issues/104) Phase C — the resolve-by-URN read path).  Unset/empty/unknown → the Postgres object backend (`noetl.result_store`, today's path; byte-identical no-op).  `gcs` → the GCS-compatible backend that holds the Feather/JSON result tier the materializer writes and the worker's resolve-by-URN read path serves from.  With `gcs` but an **empty** `NOETL_OBJECT_STORE_GCS_BUCKET` the server logs a WARN and falls back to Postgres (fail-safe, never a hard start failure).  Lands via [noetl/server#262](https://github.com/noetl/server/pull/262) (review).  **Default Postgres in every environment; `gcs` is an opt-in, reversible step.** |
 | `NOETL_OBJECT_STORE_GCS_BUCKET` | — | with `BACKEND=gcs` | GCS bucket holding the derived §7 physical result keys.  Required when `BACKEND=gcs`; empty → the server falls back to the Postgres backend. |
