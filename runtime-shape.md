@@ -6,6 +6,14 @@
 > [deployment-specification](deployment-specification) for the current shape and
 > [noetl/ai-meta#220](https://github.com/noetl/ai-meta/issues/220) for what was
 > removed.
+>
+> **Scope: the internal bus.** NoETL's own command bus, event bus and KV store
+> no longer speak NATS. This says nothing about the **`nats` tool kind**, which
+> is a supported user-facing integration for business-logic data and messaging
+> against the *user's own* broker — one of several such kinds alongside
+> `postgres`, `duckdb`, `http` and the object stores. It runs in the worker from
+> the separate `noetl-tools` crate and was untouched by this removal. EHDB is
+> internal transient infrastructure and is never exposed as a user store.
 
 
 **Status:** Design proposal — tracked under
