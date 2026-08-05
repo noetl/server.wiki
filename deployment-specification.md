@@ -873,10 +873,17 @@ until ops opts in.  **Removed in the NATS cleanup** — see the banner at the to
 | `NOETL_RESULT_TIER_GC` | `false` | no | **Result-tier garbage collection** ([noetl/ai-meta#104](https://github.com/noetl/ai-meta/issues/104) Phase F).  Gates the `POST /api/internal/result-tier/gc` sweep endpoint the `system/scheduled_cleanup` playbook calls.  `false` (default) → the endpoint returns a **disabled no-op report** and deletes nothing (byte-identical no-op).  Truthy → the conservative, dry-run-first sweeper runs: it lists/reclaims **only provably-dead** objects in the Feather/JSON result tier — an object whose §7 key parses an `execution=<eid>` segment, whose execution has **no surviving `noetl.event` row** (aged out of event retention, or an orphan), and which is **past a grace window** (derived from the execution_id mint time).  It **NEVER deletes a live-referenced object** — `decide()` skips any object whose execution still has events before any deletion is considered, in dry-run and delete mode alike (the safety invariant, unit-tested).  The sweep is **dry-run by default** (the playbook's `result_tier_gc_dry_run`), so even with the flag on it lists candidates and deletes nothing until explicitly told to.  Deliberately scoped OUT: attempt-version reaping (OQ1, open) and `result_store` retirement (OQ5) — tier GC keys off execution retention, independent of both.  Outcomes on `noetl_result_tier_gc_total{outcome}` (`no_op` / `scanned` / `deleted` / `skipped_live` / `skipped_grace` / `skipped_unparseable` / `error`).  **Default `false` in every environment; opt-in, reversible.** |
 | `NOETL_REGISTRY_ENABLED` | (unset → off) | no | **Model/dataset/eval/release registry** ([noetl/ai-meta#146](https://github.com/noetl/ai-meta/issues/146), SLM platform foundation **G3**).  Off (default) → the `noetl.registry` table is **not created** and the `/api/internal/registry/*` routes are **not mounted** (byte-identical no-op; default deployments carry no new schema or surface).  Truthy (`1`/`true`/`yes`/`on`, case-insensitive) → the table is created at startup and the registry routes (`register` / `list` / `resolve`, all service-account gated) are mounted.  The registry is a typed, versioned catalog index built on the #104 object backend: an entry records a `kind` (`model`/`dataset`/`eval`/`release`), `name`, monotonic `version`, an `artifact_uri` (an object-store key under `noetl/registry/…`, distinct from the result tier's `…/results/…` so the #104 GC sweep never touches it), `metadata` (metrics/base-model/recipe), and `lineage` (parent `registry://` refs).  Addressed by a `registry://<kind>/<name>/<version>` URN (or fully-qualified `registry://<tenant>/<project>/<kind>/<name>/<version>`; `<version>` is an int or `latest`) that resolves like a result-tier `noetl://` URN.  Outcomes on `noetl_registry_ops_total{op,outcome}` (`register`/`list`/`resolve`).  Artifact blob bytes go through the existing object endpoint (`PUT/GET /api/internal/objects/{*key}`).  Lands via [noetl/server#266](https://github.com/noetl/server/pull/266) (review).  **Default off in every environment; additive opt-in, reversible.** |
 
-**Metrics:** `noetl_event_stream_published_total{event_type}` (counter) +
-`noetl_event_stream_cursor` (gauge — the last `noetl.event.id` published; pair
-with `MAX(id)` for publish lag) + `noetl_projection_advanced_total` (counter —
-executions advanced by the projector).
+**Metrics:** `noetl_projection_advanced_total` (counter — executions advanced
+by the projector).
+
+This previously also listed `noetl_event_stream_published_total{event_type}`
+and `noetl_event_stream_cursor`, which measured the CQRS write-path **tailer**
+publishing onto the `noetl_events` JetStream stream. T5 deleted JetStream and
+the tailer with it; both metrics — and `noetl_event_stream_skipped_total`,
+whose skip condition was "payload over the NATS max" — are removed in
+[noetl/ai-meta#242](https://github.com/noetl/ai-meta/issues/242). Because they
+were lazily registered and nothing called their recorders, they were never
+present on `/metrics` to read as zero.
 
 **Endpoint:** `POST /api/internal/projection/advance` (service-account gated,
 like the rest of `/api/internal/*`) — body `{"execution_ids": [..]}`; recomputes
