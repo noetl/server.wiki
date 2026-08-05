@@ -314,6 +314,47 @@ Observability: `noetl_auth_jwt_verify_total{mode,outcome}` (outcome ∈
 with a fixed error taxonomy — **never** the token, key, or claim
 values.
 
+### Cloud-provider credential minting
+
+> Documented 2026-08-05 — read by the binary, previously on no page of this
+> wiki. None is set in prod, so every one runs on the default below.
+
+These configure how the server mints short-lived cloud credentials while
+resolving a keychain alias. They are endpoint/scope overrides: correct values
+are baked in, and the variables exist for sovereign clouds, emulators and
+tests.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_KMS_PROVIDER` | `local` | no | Key manager backing envelope encryption. `local` uses the configured master key; the alternative is GCP KMS. |
+| `NOETL_GCP_KMS_KEY` | unset | when `NOETL_KMS_PROVIDER` is GCP | Full KMS key resource name. |
+| `NOETL_GCP_IMPERSONATE_SA` | unset | no | Default service account to impersonate when minting a token. |
+| `NOETL_GCP_IAM_LIFETIME_SECS` | `3600` | no | Requested token lifetime. Non-numeric values fall back to the default silently. |
+| `NOETL_GCP_IAM_CREDENTIALS_ENDPOINT` | `https://iamcredentials.googleapis.com/v1` | no | IAM Credentials API endpoint. Override for a sovereign cloud or a test double. |
+| `NOETL_AWS_STS_DURATION_SECS` | `3600` | no | Requested STS session duration; same silent numeric fallback. |
+| `NOETL_AWS_STS_ENDPOINT_OVERRIDE` | unset (global STS) | no | STS endpoint override, e.g. a regional endpoint or a local mock. |
+| `NOETL_AZURE_AAD_HOST` | `https://login.microsoftonline.com` | no | AAD authority host. Override for Azure Government / China. |
+| `NOETL_AZURE_OAUTH_SCOPE` | `https://graph.microsoft.com/.default` | no | Default OAuth scope requested. |
+
+⚠ The numeric ones (`…_LIFETIME_SECS`, `…_DURATION_SECS`) parse with
+`.ok().and_then(parse)` and fall back to the default on **any** unparseable
+value — a typo shortens or lengthens nothing visibly, it just leaves the
+default in place.
+
+### Insecure-default guard
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_ALLOW_INSECURE_DEFAULT_KEY` | off | **must stay off in prod** | Permits startup with the built-in default master key instead of a supplied one. Intended for local development only; enabling it in a deployed environment makes envelope encryption decorative. |
+
+### Result-tier and state-shard GC
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_STATE_SHARD_GC` | off | no | Enables garbage collection of closed state shards. |
+| `NOETL_STATE_SHARD_OPEN_GRACE_MULTIPLIER` | `7` | no | Multiplier applied to the shard open-TTL before GC may reclaim a shard, so a shard still being written is not collected. Values `< 1` are **rejected and the default used** — the one variable in this group that validates rather than silently accepting. |
+| `NOETL_RESULT_TIER_GC_SINK_GATE` | off | no | Gates result-tier GC on the `SinkGate` signal ([#199](https://github.com/noetl/ai-meta/issues/199)); default-off and not in prod. |
+
 ### Secret providers (keychain resolution)
 
 The keychain resolver fetches a `provider:`-backed credential alias from an
