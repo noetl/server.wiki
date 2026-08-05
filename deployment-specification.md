@@ -913,14 +913,56 @@ both prod-validated 2026-07-30:
   [server#291](https://github.com/noetl/server/pull/291), **open / held for
   review**.
 
-**Rollback** is a single env flip back to `nats` on the server and every
-worker pool, valid for as long as NATS remains installed.
+**Rollback** was a single env flip back to `nats` on the server and every
+worker pool. ⚠ **That is no longer available.** T5 completed and NATS is
+deleted from the shastaratech prod cluster — `kubectl get ns nats` returns
+`NotFound` and no workload in ns `noetl` or ns `gateway` carries a `NATS_*`
+variable. Rolling back now means rolling the *image* back, not flipping a flag
+([noetl/ai-meta#194](https://github.com/noetl/ai-meta/issues/194)).
 
 Full cutover procedure, the four-round prod execution log, and the T5
 checklist:
 [ehdb wiki — Runbook: L1 Command-Bus Cutover](https://github.com/noetl/ehdb/wiki/Runbook-L1-Command-Bus-Cutover).
 
+### Events bus — the durable log's transport ([noetl/ai-meta#194](https://github.com/noetl/ai-meta/issues/194) T3)
+
+> **Live in production and undocumented here until 2026-08-05.** All three
+> variables below are set on `noetl-server-rust` in shastaratech prod today.
+> They were found by diffing `env::var("NOETL_*")` call sites in `origin/main`
+> against this page — which is the check Rule 2a exists to make unnecessary.
+
+Distinct from the command bus above. The command bus carries *dispatch*
+notifications; this carries the **event append path**, and post-T5 it is the
+sole writer of the durable log — so a misconfiguration here does not degrade
+throughput, it stops the log.
+
+One writer process hosts both buses over three PVCs; the events face listens on
+**9103** (ingest), 9104 (claim), 9105 (SSE), 9106 (metrics), 9107 (KV), 9108
+(WAL fan-out). There is no separate events-bus workload, which reads easily as
+"the events bus is not deployed".
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_EVENT_BUS` | unset (empty) | yes, in prod | Transport selector, parsed from the raw string; anything not naming EHDB leaves the EHDB publisher unconstructed. **Prod: `ehdb`.** |
+| `NOETL_EVENT_BUS_WRITER_ADDRS` | unset (empty) | yes, when `ehdb` | Shard→writer routing table, `<shard>@<host>:<port>` comma-separated. Empty parses to no routes and `is_configured()` is then false — the publisher is silently inert rather than erroring. **Prod: `0@noetl-cmdbus-writer-0.noetl.svc.cluster.local:9103`.** |
+| `NOETL_EVENT_SHARD_COUNT` | `1` | no | Number of event shards the router hashes across. Non-numeric values fall back to `1` without complaint, so a typo here silently collapses sharding. **Prod: `1`.** |
+
+⚠ The failure mode these share is worth stating once: each falls back to a
+quiet default rather than refusing to start. A missing `NOETL_EVENT_BUS_WRITER_ADDRS`
+does not crash the server — it produces a publisher that reports itself
+unconfigured, and the symptom appears downstream as an empty log.
+
+### Internal API token
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_INTERNAL_API_TOKEN` | unset | yes, in prod | Bearer credential for the `/api/internal/*` routes the system worker pool calls (`agents/rules/data-access-boundary.md`). Set on `noetl-server-rust` and both system pools in prod. **Supply from a K8s Secret — never inline in a manifest** ([noetl/ai-meta#188](https://github.com/noetl/ai-meta/issues/188) is the same defect for a different credential). Value deliberately not recorded here. |
+
 ### NATS
+
+> ⚠ **Retired.** NATS is deleted from the shastaratech prod cluster (T5). This
+> section is kept because the variables still exist in the code path, but
+> nothing in prod sets them and there is no NATS server to point them at.
 
 | Variable | Default | Required | Why |
 | :-- | :-- | :-: | :-- |
