@@ -1143,6 +1143,43 @@ to its own infrastructure.
 
 ## Observability
 
+- **`noetl_server_build_info{version}`** — always `1`; the `version` label
+  identifies the running binary.
+
+  Read this first when a metric you expect is missing. `Registry::gather`
+  prunes metric families with no children, so **every labelled metric is absent
+  from `/metrics` until something increments it** — registering it is not
+  enough. Absence is therefore ambiguous between "this has never happened" and
+  "this binary predates the metric", and the two want opposite responses. A
+  freshly-started server exposes only a handful of families; prod exposes 10 of
+  the 136 defined.
+
+  Where the label set is closed, the series are pinned at `0` at startup — see
+  `noetl_ehdb_command_publish_failed_total{reason}` and
+  `noetl_event_ingest_publish_skipped_total{reason}` below. The pinning happens
+  in `main`, unconditionally: it was briefly inside the EHDB config branch,
+  which left the series absent on exactly the configuration whose
+  `no_transport` reason someone would be reading. Added in
+  [noetl/ai-meta#238](https://github.com/noetl/ai-meta/issues/238).
+
+- **`noetl_event_ingest_publish_skipped_total{reason}`** — events that took the
+  INSERT path instead of the publish path, and which of `should_publish`'s
+  three conditions sent them there:
+
+  | `reason` | meaning | is it a fault? |
+  | :-- | :-- | :-- |
+  | `gate_off` | `NOETL_EVENT_INGEST_PUBLISH_ONLY` unset | no |
+  | `no_transport` | gate on, no usable publisher | **yes** — the durable log stops growing while executions keep completing ([#212](https://github.com/noetl/ai-meta/issues/212)) |
+  | `system_execution` | system-pool playbook, exempt by design | no |
+
+  `noetl_event_ingest_published_total` counts only the publish side, so a
+  server publishing nothing has no series there at all. On production today
+  that is the normal reading: every label is `pool="system"`, so every event is
+  exempt. Distinguishing that from a missing transport is what these three
+  reasons are for. Pair with `noetl_ehdb_event_publisher_configured` (0 means
+  `NOETL_EVENT_BUS` selected EHDB but the writer addresses resolved to no
+  routes).
+
 - **Metrics**: Prometheus surface at `/metrics` per
   [`agents/rules/observability.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/observability.md).
   Cardinality discipline: `execution_id` is a span attribute, NOT
