@@ -952,12 +952,6 @@ quiet default rather than refusing to start. A missing `NOETL_EVENT_BUS_WRITER_A
 does not crash the server — it produces a publisher that reports itself
 unconfigured, and the symptom appears downstream as an empty log.
 
-### Internal API token
-
-| Variable | Default | Required | Why |
-| :-- | :-- | :-: | :-- |
-| `NOETL_INTERNAL_API_TOKEN` | unset | yes, in prod | Bearer credential for the `/api/internal/*` routes the system worker pool calls (`agents/rules/data-access-boundary.md`). Set on `noetl-server-rust` and both system pools in prod. **Supply from a K8s Secret — never inline in a manifest** ([noetl/ai-meta#188](https://github.com/noetl/ai-meta/issues/188) is the same defect for a different credential). Value deliberately not recorded here. |
-
 ### NATS
 
 > ⚠ **Retired.** NATS is deleted from the shastaratech prod cluster (T5). This
