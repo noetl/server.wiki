@@ -1187,6 +1187,33 @@ to its own infrastructure.
   `NOETL_EVENT_BUS` selected EHDB but the writer addresses resolved to no
   routes).
 
+- **Silent-failure signals** — counters added 2026-08-05 while closing the
+  warn/error-without-metric triage ([#238](https://github.com/noetl/ai-meta/issues/238)).
+  Each covers a path that previously logged and counted nothing. All label sets
+  are closed and **pinned at 0 at startup**, so a healthy server reads zeros
+  rather than being absent.
+
+  | metric | labels | what a non-zero value means |
+  | :-- | :-- | :-- |
+  | `noetl_ehdb_command_publish_failed_total` | `reason` | A command did not reach the bus. `no_writers` = `NOETL_COMMAND_BUS=ehdb` with no writer routes, so the publish was **not attempted** and every affected execution stalls. `gave_up` = retry window exhausted. `attempt` = one retried failure. `shadow_failed` = shadow only; authoritative path unaffected. |
+  | `noetl_command_row_insert_failed_total` | `mode` | A `noetl.command` row was not written (`single` \| `batch`). Not a correctness failure — the event log is the source of truth for replay — but `container_callback.rs` resolves `catalog_id` from that table, so a later container resume may not find its catalog entry. |
+  | `noetl_system_plugin_seed_total` | `outcome` | `skipped_non_utf8` / `skipped_unreadable` mean a built-in `.wasm` plug-in is **absent from the catalog**; it surfaces much later as a drive that cannot route to `system/<name>`. The startup log reports only the count that succeeded, so 3-of-4 and 3-of-3 read identically there. |
+  | `noetl_orphan_sweep_total` | `outcome` | Orphaned-command guardrail activity. `terminated` emits `playbook.failed`; the `skipped_*` values are the negative controls. |
+  | `noetl_nonconvergence_sweep_total` | `outcome` | Systemic non-convergence sweep. Seven outcomes; `terminated` is the one that fails an execution. |
+  | `noetl_secret_refresh_total` | `outcome` | Keychain refresh. `decision_failed` means the refresh-decision read failed and the background refresh was **skipped** — the cached credential is still served, so nothing fails now, but it can go stale into a later auth failure. |
+  | `noetl_sharding_config_parse_failed` | — | `1` when `NOETL_SHARDS` / `NOETL_CLUSTER_DSN` did not parse and the server fell back to **single-pool**. The fallback is safe and deliberate; it is also silent, so an operator who configured sharding is not getting it. Set on both startup arms, so a healthy server reads `0`. |
+  | `noetl_permanent_log_lean_stage_failed_total` | — | A command-context stage failed and the context stayed inline. Correctness unaffected; the lean-log saving simply did not happen. |
+
+  ⚠ **A metric here registers when its accessor first runs.** Every metric in
+  this crate is behind a `OnceLock`, so one that no live path touches is
+  **absent** from `/metrics` rather than reading 0 — and absent is
+  indistinguishable from a binary too old to have it. `init_unlabelled_series()`
+  in `main` exists for exactly this: 11 metrics were absent from a released
+  image until it was added, including `noetl_state_build_event_scans_total`,
+  which exists to prove the never-scan invariant and *cannot prove zero while
+  absent*. Verified on kind against released images: v3.77.0 served 17 metric
+  families, v3.77.2 serves 28.
+
 - **Metrics**: Prometheus surface at `/metrics` per
   [`agents/rules/observability.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/observability.md).
   Cardinality discipline: `execution_id` is a span attribute, NOT
