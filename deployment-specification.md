@@ -1024,6 +1024,33 @@ preferred shape per `async_nats::ConnectOptions::with_user_and_password`.
 | `COMPUTERNAME` | (Windows) | — | Same fallback as `HOSTNAME` on Windows hosts (rare for production but useful for local dev). |
 | `RUST_LOG` | (build default) | no | Standard `tracing-subscriber` filter.  Default sufficient; set to `noetl_server=debug,axum=info` for targeted debugging. |
 
+### Execution-status derivation (`NOETL_EXECUTION_STATUS_FROM_STEPS`)
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_EXECUTION_STATUS_FROM_STEPS` | **off** | no | Derive an execution's status from its **step outcomes** as well as its terminal lifecycle event, so an execution whose step errored reports `FAILED` instead of `COMPLETED` ([ai-meta#251](https://github.com/noetl/ai-meta/issues/251) / [#254](https://github.com/noetl/ai-meta/issues/254)). |
+
+Off is the pre-fix behaviour: status comes only from the terminal
+`playbook.completed` / `playbook.failed` event, so a run whose step emitted
+`command.completed` with `status=error` still reports `COMPLETED`.
+
+Two details worth knowing before enabling:
+
+- **Case matters and is asymmetric.** Lifecycle events carry UPPERCASE status
+  (`RUNNING`, `COMPLETED`); step outcomes carry lowercase (`success`, `error`).
+  The comparison normalises with `lower(status)`; a case-sensitive match silently
+  matches nothing.
+- **Any step error flips the whole execution to `FAILED`** — including a *handled*
+  error branch that the playbook deliberately recovers from. That is a deliberate
+  choice, not an oversight: it is the semantics being opted into.
+
+Status is derived in **five** places (list SQL, `get_status`, `determine_status`,
+the `failed_steps` aggregate, and `has_errored_step`); the flag gates all of them
+together. Unifying those five is tracked separately in
+[#254](https://github.com/noetl/ai-meta/issues/254) — an earlier fix patched a
+helper **no endpoint calls**, which is why the flag's acceptance gate asserts
+endpoint behaviour rather than a source call site.
+
 ### Secret-resolution audit service (Phase 7b primitives)
 
 Phase 7b adds a durable audit trail of every credential resolution.
