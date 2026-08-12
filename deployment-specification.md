@@ -284,7 +284,9 @@ The envy prefix convention varies by config section:
 | `NOETL_EHDB_CROSSSTORE_PARITY_LOOKBACK_SECS` | `3600` | no | How far back the candidate scan looks.  Bounded on purpose: the tier's default backend is a pod-local log reset on restart, so an execution older than the current pod's lifetime would compare as wholly missing through no fault of the platform. |
 
 **`GET /api/ehdb/parity/executions/{id}` — the `tier_query_source` reply field**
-([ai-meta#257](https://github.com/noetl/ai-meta/issues/257) PR 4).  The verdict
+([ai-meta#257](https://github.com/noetl/ai-meta/issues/257) PR 4; introduced by
+[server#347](https://github.com/noetl/server/pull/347), worker half
+[worker#272](https://github.com/noetl/worker/pull/272)).  The verdict
 body now names **which store it compared against**, echoed from the worker
 tier-route reply the relay hop returned: `local` (that pod's own tier store) or
 `service` (the writer-fronted tier service).
