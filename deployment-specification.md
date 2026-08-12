@@ -282,6 +282,29 @@ The envy prefix convention varies by config section:
 | `NOETL_EHDB_CROSSSTORE_PARITY_SAMPLE_SIZE` | `10` | no | Executions compared per sampler tick.  Each is one indexed read plus one relay round-trip; the evidence this produces is a *rate* over a soak, which does not need volume per tick. |
 | `NOETL_EHDB_CROSSSTORE_PARITY_SETTLE_SECS` | `120` | no | How long an execution must have been quiet before it is eligible.  **Load-bearing, not a tuning knob**: the mirror is best-effort and lands after the authoritative write, so an execution that is still emitting has a tier copy legitimately a few records behind.  Comparing it reports a `count` divergence that is a race rather than a defect — and a comparator that cries wolf on healthy executions gets ignored exactly when it matters. |
 | `NOETL_EHDB_CROSSSTORE_PARITY_LOOKBACK_SECS` | `3600` | no | How far back the candidate scan looks.  Bounded on purpose: the tier's default backend is a pod-local log reset on restart, so an execution older than the current pod's lifetime would compare as wholly missing through no fault of the platform. |
+
+**`GET /api/ehdb/parity/executions/{id}` — the `tier_query_source` reply field**
+([ai-meta#257](https://github.com/noetl/ai-meta/issues/257) PR 4).  The verdict
+body now names **which store it compared against**, echoed from the worker
+tier-route reply the relay hop returned: `local` (that pod's own tier store) or
+`service` (the writer-fronted tier service).
+
+This exists because a `match` verdict is only as meaningful as the store behind
+it.  With workers on the default `NOETL_EHDB_TIER_QUERY_SOURCE=local` and more
+than one replica, the relay hop resolves the pool's ClusterIP Service and the
+comparator reads **whichever pod it happened to reach** — measured at three
+replicas, the same execution returned `divergent` / `match` / `divergent`
+depending only on which pod the relay was pinned at.  Without this field the
+three verdicts are indistinguishable in the response body, and a soak that
+sampled one replica would report a clean tier that is two-thirds empty.
+
+⚠ **The field is for attribution, not proof.**  A defect can keep
+`tier_query_source: service` truthful-looking while the pod serves from its
+local store — one mutation did exactly that, passing the label check and failing
+only the data checks.  Read it to know *what was compared*; read `matched` /
+`authoritative_count` / `divergences` to know *whether it agreed*.  A soak that
+produced no `divergent` verdict **and** no `match` verdict has measured nothing:
+require positive matches, sampled from more than one replica.
 | `NOETL_AUTO_RECREATE_RUNTIME` | `true` | no | If `true`, the server re-registers the `noetl.runtime` row for itself at startup if missing.  Set `false` in environments where runtime rows are managed externally (operator). |
 | `NOETL_RUNTIME_SWEEP_INTERVAL` | `30` | no | Seconds between runtime-pool offline-detection sweeps.  Larger value = workers take longer to be marked offline after a crash.  Default is appropriate for production. |
 | `NOETL_RUNTIME_OFFLINE_SECONDS` | (see code) | no | Heartbeat staleness threshold before a runtime row is marked offline.  Increase only when worker heartbeats are unreliable (poor network). |
