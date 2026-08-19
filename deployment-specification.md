@@ -303,6 +303,46 @@ The envy prefix convention varies by config section:
 | `NOETL_EHDB_CROSSSTORE_PARITY_SETTLE_SECS` | `120` | no | How long an execution must have been quiet before it is eligible.  **Load-bearing, not a tuning knob**: the mirror is best-effort and lands after the authoritative write, so an execution that is still emitting has a tier copy legitimately a few records behind.  Comparing it reports a `count` divergence that is a race rather than a defect — and a comparator that cries wolf on healthy executions gets ignored exactly when it matters. |
 | `NOETL_EHDB_CROSSSTORE_PARITY_LOOKBACK_SECS` | `3600` | no | How far back the candidate scan looks.  Bounded on purpose: the tier's default backend is a pod-local log reset on restart, so an execution older than the current pod's lifetime would compare as wholly missing through no fault of the platform. |
 
+| `NOETL_EHDB_CROSSSTORE_PARITY_LAG_TOLERANCE_SECS` | `0` | no | **The comparator's lag tolerance window** ([noetl/ai-meta#155](https://github.com/noetl/ai-meta/issues/155)).  Mirror-expected events younger than this are treated as *in flight* rather than as missing.  `0` (the default) is no tolerance, which is the pre-#155 comparator byte-for-byte.  **Required whenever `NOETL_EHDB_EVENTLOG_MIRROR_ASYNC` is `true`, and meaningless otherwise.**  With the mirror inline an event is in the tier before `emit_events` returns, so an immediate comparison is sound; with it queued, an execution sampled mid-flight has a tier copy that is legitimately behind — and this comparator is what demotes a `primary`-serving tier, so without a window it demotes healthy tiers on their own liveness.  The cut is a **prefix** taken at the first event newer than the window and excludes it from **both** sides, so a fast mirror is not scored as holding extra records.  A *latency* concession, never a coverage one: a genuinely lost event is invisible for the window and then reports `missing_event` forever.  Set it just above the observed `noetl_ehdb_eventlog_mirror_lag_seconds` p99 and no higher — a wider window is a longer blind spot.  An execution wholly inside the window scores the parity outcome `pending_mirror`, never `match`.  Published as `noetl_ehdb_crossstore_parity_lag_tolerance_seconds` so the ops alert reads the configured value instead of a copy of it.  Metrics: `noetl_ehdb_crossstore_pending_total{tier}`, parity outcome `pending_mirror`, and the two sampler controls `lag_within_window` / `lag_beyond_window`. |
+
+### Async event-log mirror (noetl/ai-meta#155)
+
+The server-side mirror used to run inline on `emit_events`, so every
+authoritative event paid a relay round trip plus a tier append before the write
+returned — measured at **110 ms per call, 76 calls, 8.4 s per Muno planner
+turn** on prod.  Behind `NOETL_EHDB_EVENTLOG_MIRROR_ASYNC` it goes through a
+bounded in-process queue drained by a single task.
+
+Backpressure is a three-rung ladder and **every rung keeps the event**:
+`try_send`, then wait for capacity with a timeout, then deliver inline.  There
+is no drop rung.  The third rung is the only path that can deliver out of order
+relative to batches still queued for the same execution, so it is metered
+separately (`queue_full_inline`) and alerted on.
+
+⚠ **`..._MIRROR_ASYNC=true` with `..._LAG_TOLERANCE_SECS=0` is the dangerous
+pairing** — the mirror is queued and the comparator has no window, so it will
+demote the tier on its own liveness.  Set both or neither.  The alerts and the
+revert are in
+[`runbooks/noetl-ehdb-mirror-async.md`](https://github.com/noetl/ops/blob/main/runbooks/noetl-ehdb-mirror-async.md).
+
+| variable | default | required | meaning |
+| :-- | :-- | :-- | :-- |
+| `NOETL_EHDB_EVENTLOG_MIRROR_ASYNC` | `false` | no | Arms the queue and the drain task, once, at startup (not lazily on first mirror — a lazy arm would make "armed" depend on traffic).  Off, `mirror_rows` takes the inline path byte-identically and this is four gauges reading 0.  Published as `noetl_ehdb_eventlog_mirror_async_enabled` so "off" and "on but the drain never started" are not the same scrape. |
+| `NOETL_EHDB_EVENTLOG_MIRROR_QUEUE_CAPACITY` | `512` | no | Queue depth in **batches** (one `emit_events` call each), so ~40 Muno turns of headroom.  Sized to absorb a burst, not to hide a stall: past this the producer is meant to feel it, because a queue deep enough never to push back is one whose lag can exceed the parity window with nothing noticing.  A junk value falls back to the default rather than producing a zero-capacity queue. |
+| `NOETL_EHDB_EVENTLOG_MIRROR_ENQUEUE_TIMEOUT_MS` | `5000` | no | How long the emit path waits for room before falling back to inline delivery.  Matches the inline relay's own timeout, so the worst case a caller can see is unchanged from the synchronous mirror. |
+| `NOETL_EHDB_EVENTLOG_MIRROR_DRAIN_MAX_BATCHES` | `64` | no | Most batches one drain pass takes off the queue before delivering.  Bounds how large one execution's coalesced request can grow, so a deep queue cannot build a request past the tier's page cap.  The coalescing is what finally gives the batch-capable tier append (ehdb#317) multi-record work — it was measured inert under the synchronous mirror. |
+| `NOETL_EHDB_EVENTLOG_MIRROR_FLUSH_TIMEOUT_MS` | `10000` | no | How long SIGTERM waits for the queue to empty.  Without the flush a rolling restart drops queued events permanently — nothing retries a mirror — and they surface later as `missing_event` divergence with nothing pointing at the cause.  Whatever is still pending at the deadline is counted as `shutdown_abandoned` so it stays attributable. |
+
+Metrics: `noetl_ehdb_eventlog_mirror_queue_total{outcome}` over the closed set
+`enqueued` / `enqueued_after_wait` / `queue_full_inline` / `queue_closed_inline`
+/ `drained` / `shutdown_abandoned`; `noetl_ehdb_eventlog_mirror_lag_seconds`
+(enqueue → durable, the evidence the parity window is respected rather than
+assumed); `noetl_ehdb_eventlog_mirror_pending_events` (the coverage gauge — a
+stalled queue publishes **no** lag observations, so its histogram reads exactly
+like an idle system and only this gauge separates the two);
+`noetl_ehdb_eventlog_mirror_queue_depth`; `noetl_ehdb_eventlog_mirror_async_enabled`.
+All pinned at 0 unconditionally.
+
 **`GET /api/ehdb/parity/executions/{id}` — the `tier_query_source` reply field**
 ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257) PR 4; introduced by
 [server#347](https://github.com/noetl/server/pull/347), worker half
