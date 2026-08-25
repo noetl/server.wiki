@@ -343,6 +343,78 @@ like an idle system and only this gauge separates the two);
 `noetl_ehdb_eventlog_mirror_queue_depth`; `noetl_ehdb_eventlog_mirror_async_enabled`.
 All pinned at 0 unconditionally.
 
+
+### EHDB projection tier (tier 2) — noetl/ai-meta#265
+
+**Built, kind-gated, and NOT serving anywhere.** Every variable below is
+default-off, and prod sets none of them. Turning any of them on is a per-step
+decision recorded in
+[`playbooks/265-projection-tier/CUTOVER.md`](https://github.com/noetl/ai-meta/blob/main/playbooks/265-projection-tier/CUTOVER.md)
+and needs an explicit go from the owner.
+
+The tier mirrors **`noetl.projection_snapshot`** — the orchestrator read model —
+and NOT `noetl.projection`, which is a dead Python-era table with 0 rows and no
+Rust writer. A comparator pointed at that one would report perfect parity
+forever against a tier that mirrors nothing.
+
+Two facts that shape everything here:
+
+- **The incumbent writes sparsely.** A 13-event execution completes and gets
+  **no** snapshot row: the orchestrator's self-write needs a throttled
+  consistency COUNT to land in the same pass, and on a short execution the two
+  never coincide. So "0 divergences" over an unmeasured population is a vacuous
+  pass — read `noetl_ehdb_projection_snapshot_gate_total` (the coverage
+  denominator) in the same breath.
+- **`tier` read mode makes the tier an input to the incumbent.**
+  `POST /api/internal/projection/advance` rebuilds *then* saves, so a wrong
+  snapshot that got served would be folded forward and written back — and the
+  comparator would then report `match`, because both stores agree on the
+  corrupted value. `verify` mode cannot do this. That is why `verify` is not an
+  optional intermediate step.
+
+| variable | default | required | meaning |
+| :-- | :-- | :-- | :-- |
+| `NOETL_EHDB_PROJECTION_MIRROR_SOURCE` | unset (no mirror) | no | Arms the server-authored mirror on the **exact** string `server`; anything else is off. The mirror sits **inside** `orch_snapshot::save`, the single `INSERT INTO noetl.projection_snapshot` in the service, so a bypass would have to be a second INSERT — which a guard test counts rather than names. Fires only after the upsert succeeds, so the tier can never be ahead of the incumbent by way of a write that did not happen. A **separate variable** from the event log's: sharing one would arm tier 2 on the next rollout, since prod already sets tier 1's. Metrics: `noetl_ehdb_projection_mirror_total{outcome}` over `mirrored`/`unconfigured`/`unavailable`/`degraded`, pinned at 0. |
+| `NOETL_EHDB_PROJECTION_PARITY_ENABLED` | `false` | no | The cross-store comparator against `noetl.projection_snapshot`. Read-only; it has no serve effect. Content parity here is **stronger than the event log's**: `orch_snapshot::save` already computes `sha256(snapshot)` and the mirror carries that value verbatim, so the comparator compares two copies of **one** value rather than two derivations. Scoped per execution — a whole-table presence check would report ~3,320 missing rows on day one, because snapshots outlive their events by 138×. Metrics: `noetl_ehdb_crossstore_parity_total{tier="projection",outcome}`, `..._divergence_total{tier="projection",kind}` over 8 kinds, and `noetl_ehdb_projection_control_total{control,result}` — 9 self-controls that make a zero readable. |
+| `NOETL_EHDB_PROJECTION_READ_SOURCE` | `postgres` | no | **The only variable here that changes what a caller receives.** `postgres` is the pre-#265 read exactly — no relay call, no extra query, so a tier that is off costs nothing. `verify` reads **both** and serves the tier only when it agrees on version *and* checksum: safe by construction rather than by the checks being right, because the fallback is already in hand. `tier` serves from the tier and reads the incumbent only on a demote. Anything unrecognised resolves to `postgres`, warned once per distinct value — a typo must not take reads off the incumbent. Metrics: `noetl_ehdb_projection_read_total{outcome}`, one label per demote reason. |
+| `NOETL_EHDB_PROJECTION_MIRROR_ASYNC` | `false` | no | Takes the mirror off the orchestrator's write path — `save` is called from the inline self-write in `trigger_orchestrator_inner`. Never-drop ladder: `try_send`, then `reserve().await` with a timeout (real backpressure), then inline delivery. **Requires a non-zero tolerance window below**; with a zero window the process **refuses to arm**, stays inline, logs `REFUSING to arm the async projection mirror`, and leaves `noetl_ehdb_projection_mirror_async_enabled` at 0. Set both or neither. |
+| `NOETL_EHDB_PROJECTION_PARITY_LAG_TOLERANCE_SECS` | `0` | no | How long the comparator forgives a tier that is merely **behind**. Forgives **lateness only** — `missing_execution` and `stale_version`, the two shapes an in-flight snapshot produces. A tier **ahead** of the event log is divergent at any window size, because a mirror that has not caught up cannot produce a record claiming an event that does not exist. An execution inside the window scores `pending_mirror` and publishes **no** divergence evidence (an untaken comparison is not a divergence — server#354/ai-meta#264 is the record of getting that wrong on tier 1). Published as `noetl_ehdb_projection_parity_lag_tolerance_seconds` so an alert reads the value rather than a copy of it. Set it just above the observed `noetl_ehdb_projection_mirror_lag_seconds` p99 and no higher: a wider window is a longer blind spot. |
+| `NOETL_EHDB_PROJECTION_MIRROR_QUEUE_CAPACITY` | `512` | no | Queue depth in snapshots. Sized to absorb a burst, not to hide a stall. |
+| `NOETL_EHDB_PROJECTION_MIRROR_ENQUEUE_TIMEOUT_MS` | `5000` | no | How long the writer waits for room before delivering inline. Matches the inline relay's own timeout, so the worst case a caller sees is unchanged. |
+| `NOETL_EHDB_PROJECTION_MIRROR_DRAIN_MAX` | `64` | no | Most snapshots one drain pass takes before delivering. |
+| `NOETL_EHDB_PROJECTION_MIRROR_FLUSH_TIMEOUT_MS` | `10000` | no | How long SIGTERM waits for the queue to empty. What is still pending at the deadline is counted `shutdown_abandoned`, because a snapshot lost at exit surfaces later as a divergence with nothing pointing at the cause. |
+
+Demote reasons on `noetl_ehdb_projection_read_total{outcome}` — one label each,
+never a single `demoted`, because they want opposite operator responses:
+
+| outcome | fault? | meaning |
+| :-- | :-- | :-- |
+| `served_tier` | — | the read came from the tier |
+| `disabled` | no | `READ_SOURCE=postgres`; the read never touched the tier |
+| `missing` | **no** | the tier holds nothing for this execution — every execution predating the mirror arming |
+| `no_incumbent` | **no** | neither store has a snapshot yet; the normal state of a short execution |
+| `unconfigured` | **no** | `NOETL_EHDB_WORKER_QUERY_URL` unset |
+| `stale_within_window` | **no** | behind, inside the tolerance window — the async mirror working |
+| `stale_version` | yes | behind, past the window |
+| `version_ahead` | **yes — the dangerous one** | the tier claims a version above `MAX(event_id)`. Serving it would skip events and return a state that never existed |
+| `checksum` | yes | the record's digest does not describe its own body |
+| `no_body` | yes | a digest with no snapshot: verifiable, not servable |
+| `divergent` | yes | `verify` mode: same version, different digest |
+| `unavailable` / `unreadable` | yes | the relay failed / answered with something that is not a record set |
+| `undeserialisable` | yes | the body does not parse as a `WorkflowState` |
+
+Coverage: `noetl_ehdb_projection_snapshot_gate_total{outcome}` —
+`written` / `skipped_unsettled` / `skipped_interval` / `skipped_projector_owns`
+/ `skipped_no_state`, recorded at the **gate** rather than at the writer,
+because the writer only sees the passes that got through. ⚠ This counter has
+never been observed moving end-to-end: the kind cluster's executions do not
+reach `trigger_orchestrator_inner`. Its labels are unit-tested; **watch it on
+the first prod shadow.**
+
+Kind-gate evidence: `playbooks/265-projection-tier/RESULTS.md` (phase A, 9 arms),
+`RESULTS-B1.md` (read-serve, 8 arms / 129 assertions),
+`RESULTS-G3.md` (async mirror + window, 6 arms / 75 assertions).
+
 **`GET /api/ehdb/parity/executions/{id}` — the `tier_query_source` reply field**
 ([ai-meta#257](https://github.com/noetl/ai-meta/issues/257) PR 4; introduced by
 [server#347](https://github.com/noetl/server/pull/347), worker half
