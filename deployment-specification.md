@@ -377,6 +377,7 @@ Two facts that shape everything here:
 | `NOETL_EHDB_PROJECTION_MIRROR_SOURCE` | unset (no mirror) | no | Arms the server-authored mirror on the **exact** string `server`; anything else is off. The mirror sits **inside** `orch_snapshot::save`, the single `INSERT INTO noetl.projection_snapshot` in the service, so a bypass would have to be a second INSERT — which a guard test counts rather than names. Fires only after the upsert succeeds, so the tier can never be ahead of the incumbent by way of a write that did not happen. A **separate variable** from the event log's: sharing one would arm tier 2 on the next rollout, since prod already sets tier 1's. Metrics: `noetl_ehdb_projection_mirror_total{outcome}` over `mirrored`/`unconfigured`/`unavailable`/`degraded`, pinned at 0. |
 | `NOETL_EHDB_PROJECTION_PARITY_ENABLED` | `false` | no | The cross-store comparator against `noetl.projection_snapshot`. Read-only; it has no serve effect. Content parity here is **stronger than the event log's**: `orch_snapshot::save` already computes `sha256(snapshot)` and the mirror carries that value verbatim, so the comparator compares two copies of **one** value rather than two derivations. Scoped per execution — a whole-table presence check would report ~3,320 missing rows on day one, because snapshots outlive their events by 138×. Metrics: `noetl_ehdb_crossstore_parity_total{tier="projection",outcome}`, `..._divergence_total{tier="projection",kind}` over 8 kinds, and `noetl_ehdb_projection_control_total{control,result}` — 9 self-controls that make a zero readable. |
 | `NOETL_EHDB_PROJECTION_READ_SOURCE` | `postgres` | no | **The only variable here that changes what a caller receives.** `postgres` is the pre-#265 read exactly — no relay call, no extra query, so a tier that is off costs nothing. `verify` reads **both** and serves the tier only when it agrees on version *and* checksum: safe by construction rather than by the checks being right, because the fallback is already in hand. `tier` serves from the tier and reads the incumbent only on a demote. Anything unrecognised resolves to `postgres`, warned once per distinct value — a typo must not take reads off the incumbent. Metrics: `noetl_ehdb_projection_read_total{outcome}`, one label per demote reason. |
+| `NOETL_EHDB_RECOVERY_SOURCE` | `spine` | no | **Where a recovery fold resolves its events (noetl/ai-meta#307).** `spine` is the pre-#307 behaviour exactly: fold only from the worker's in-memory state-builder index. That index holds **in-flight** executions and evicts them on completion, while the comparator by its nature asks about **completed** ones — so coverage was ~0 *by construction*, and nothing said so except a zero, which reads the same as healthy and quiet. `verify` attempts the durable EHDB event-log tier when the spine refuses, records what it *would* have done, and still returns the spine's refusal — the dark-launch rung, so coverage becomes measurable without anything unproven driving an execution. `tier` serves from it. Unrecognised resolves to `spine`, warned once per distinct value; the direction matters, because falling *forward* would let a typo silently change which store drives executions. Metrics: `noetl_ehdb_recovery_fold_total{source,outcome}` (every pair pinned at 0 — the value being read here *is* a zero, and an absent series would be indistinguishable from one) and `noetl_ehdb_recovery_source_info{mode}`, which publishes the mode because otherwise "the tier never folded" and "the tier fallback is off" are the same evidence. |
 | `NOETL_EHDB_PROJECTION_MIRROR_ASYNC` | `false` | no | Takes the mirror off the orchestrator's write path — `save` is called from the inline self-write in `trigger_orchestrator_inner`. Never-drop ladder: `try_send`, then `reserve().await` with a timeout (real backpressure), then inline delivery. **Requires a non-zero tolerance window below**; with a zero window the process **refuses to arm**, stays inline, logs `REFUSING to arm the async projection mirror`, and leaves `noetl_ehdb_projection_mirror_async_enabled` at 0. Set both or neither. |
 | `NOETL_EHDB_PROJECTION_PARITY_LAG_TOLERANCE_SECS` | `0` | no | How long the comparator forgives a tier that is merely **behind**. Forgives **lateness only** — `missing_execution` and `stale_version`, the two shapes an in-flight snapshot produces. A tier **ahead** of the event log is divergent at any window size, because a mirror that has not caught up cannot produce a record claiming an event that does not exist. An execution inside the window scores `pending_mirror` and publishes **no** divergence evidence (an untaken comparison is not a divergence — server#354/ai-meta#264 is the record of getting that wrong on tier 1). Published as `noetl_ehdb_projection_parity_lag_tolerance_seconds` so an alert reads the value rather than a copy of it. Set it just above the observed `noetl_ehdb_projection_mirror_lag_seconds` p99 and no higher: a wider window is a longer blind spot. |
 | `NOETL_EHDB_PROJECTION_MIRROR_QUEUE_CAPACITY` | `512` | no | Queue depth in snapshots. Sized to absorb a burst, not to hide a stall. |
@@ -1448,3 +1449,34 @@ Cloud Build + GKE.
   blueprint (server + publisher + projector + system_pool).
 - [noetl/ops Helm chart + manifests](https://github.com/noetl/ops) — the deployment-time implementation.
 - [`agents/rules/wiki-maintenance.md`](https://github.com/noetl/ai-meta/blob/main/agents/rules/wiki-maintenance.md) — the rule that requires this page to update in lockstep with code.
+
+
+## The tier payload contract (`mirror_payload_version`)
+
+Records the server mirrors into the EHDB event-log tier carry
+`mirror_payload_version`. **v1 (the absent value) omitted `context`.**
+
+That was invisible while the tier was only ever compared on an identifying
+projection — `event_id`, `event_type`, `step`, `status` — none of which touch it.
+It stops being invisible the moment anything **folds** a tier record, because
+`WorkflowState::apply_event` reads `context`: it is where `workload`, `path` and
+`version` come from on the start event. A v1 record therefore folds into a
+*different state* than the same event read from `noetl.event`.
+
+v2 carries `context`. A folding reader refuses a pre-v2 record with its own
+reason, `payload_too_old`, rather than folding it short and reporting the missing
+`context` as a **digest divergence** — those are different facts and want
+different operator responses. One stale record refuses the whole execution,
+because folding the v2 majority and dropping the v1 remainder produces a state
+for a history that never happened.
+
+The version is written explicitly rather than inferred from whether `context` is
+present: a genuinely-null `context` and a pre-v2 record are indistinguishable by
+that test, and one is foldable while the other is not.
+
+**Operational consequence.** Immediately after a deploy that introduces v2, the
+equivalence sweep
+(`GET /api/ehdb/projection-recovery/equivalence?limit=N`) reports mostly
+`payload_too_old`, because existing tier records predate it. It fills in as new
+executions complete. That is correct behaviour, not a fault — but it does mean
+the sweep can only ever attest to executions completed **after** the deploy.
