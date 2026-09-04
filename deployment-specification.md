@@ -468,6 +468,46 @@ only the data checks.  Read it to know *what was compared*; read `matched` /
 `authoritative_count` / `divergences` to know *whether it agreed*.  A soak that
 produced no `divergent` verdict **and** no `match` verdict has measured nothing:
 require positive matches, sampled from more than one replica.
+
+**`POST /api/ehdb/repair/executions/{execution_id}` — scoped tier repair**
+([ai-meta#313](https://github.com/noetl/ai-meta/issues/313) /
+[ai-meta#320](https://github.com/noetl/ai-meta/issues/320); introduced by
+[server#399](https://github.com/noetl/server/pull/399), v3.101.0).  Re-mirrors
+**only** the event IDs the cross-store comparator reports as absent from the
+EHDB event-log tier for one execution.  No env var arms it — it is an
+unconditional route, inert until called.
+
+It exists because #320 dropped a failed mirror delivery silently, so the tier
+carries a completeness deficit that no amount of waiting closes: a lost event
+is not late, and the comparator's lag tolerance window (above) forgives
+lateness only.  Measured over the 100 executions the parity API exposes, the
+structural lag was **0** and the real deficit **318 events across 52
+executions**, 303 of them inside the #320 load-run window.
+
+Four properties, each held by a gate that a mutation breaks:
+
+| property | what it means |
+| :-- | :-- |
+| **scoped** | fetches and re-mirrors only the absent IDs (`WHERE execution_id = $1 AND event_id = ANY($2)`), never the whole execution |
+| **idempotent** | a second call is a no-op, because the tier append path deduplicates on `event_id` ([ehdb#352](https://github.com/noetl/ehdb/pull/352) + [worker#309](https://github.com/noetl/worker/pull/309)) |
+| **non-inflating** | both the before and after comparisons run under `ParityRecording::Inspect` |
+| **honest** | the outcome is keyed on the **post-repair missing count**, not on rows delivered, so an ID unrecoverable from `noetl.event` is reported as unrecoverable rather than laundered into success |
+
+⚠ The non-inflating property is the one to hold onto.
+[ai-meta#264](https://github.com/noetl/ai-meta/issues/264) recorded that the
+parity *endpoint* writes the counter its own paging alert reads, so
+investigating a divergence inflates it.  A repair endpoint comparing under
+`Record` would do the same thing **twice**, while claiming to fix it — the
+divergence counter would climb during a successful repair.
+
+The comparator's `CrossStoreReport` gained `missing_event_ids: Vec<i64>` in the
+same change (`skip_serializing_if = "Vec::is_empty"`, so the wire shape is
+unchanged when nothing is missing).  That list is this endpoint's input.
+
+**Not yet run against prod.**  Released in v3.101.0; whether that image is
+rolled is a separate question, and invoking the route is an operator action
+either way — there is no sampler and nothing calls it on a timer.  Repairing
+the measured deficit is an owner scope decision, not a background task.
 | `NOETL_AUTO_RECREATE_RUNTIME` | `true` | no | If `true`, the server re-registers the `noetl.runtime` row for itself at startup if missing.  Set `false` in environments where runtime rows are managed externally (operator). |
 | `NOETL_RUNTIME_SWEEP_INTERVAL` | `30` | no | Seconds between runtime-pool offline-detection sweeps.  Larger value = workers take longer to be marked offline after a crash.  Default is appropriate for production. |
 | `NOETL_RUNTIME_OFFLINE_SECONDS` | (see code) | no | Heartbeat staleness threshold before a runtime row is marked offline.  Increase only when worker heartbeats are unreliable (poor network). |
