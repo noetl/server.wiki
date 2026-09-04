@@ -328,6 +328,8 @@ revert are in
 | variable | default | required | meaning |
 | :-- | :-- | :-- | :-- |
 | `NOETL_EHDB_EVENTLOG_MIRROR_ASYNC` | `false` | no | Arms the queue and the drain task, once, at startup (not lazily on first mirror — a lazy arm would make "armed" depend on traffic).  Off, `mirror_rows` takes the inline path byte-identically and this is four gauges reading 0.  Published as `noetl_ehdb_eventlog_mirror_async_enabled` so "off" and "on but the drain never started" are not the same scrape. |
+| `NOETL_EHDB_EVENTLOG_MIRROR_MAX_RETRIES` | `4` | no | **The fix for [noetl/ai-meta#320](https://github.com/noetl/ai-meta/issues/320)** — how many times a failed mirror delivery is retried before the batch is declared lost. Up to 5 attempts by default. Before this, `deliver` POSTed **once** and returned `()`; every failure arm ended in a `warn!` and a discard, so a transport failure was permanent data loss in a `primary`-serving tier. Measured on prod: **9 of 144 batches (6.25%) dropped in six hours with the queue completely idle** — `enqueued 144 = drained 144`, `queue_full_inline 0` — which is why the concurrency mitigation did not stop it. Retrying is safe **only because the tier deduplicates on `event_id`** ([ehdb#352](https://github.com/noetl/ehdb/pull/352) + [worker#309](https://github.com/noetl/worker/pull/309), shipped in worker v5.131.0): the common failure here is *ambiguous* — request applied, response lost — and before the dedupe a retry of one would have written the record twice. **`0` restores the pre-fix behaviour exactly** (one attempt, then drop) and is the no-redeploy rollback. Clamped to 10. |
+| `NOETL_EHDB_EVENTLOG_MIRROR_RETRY_BACKOFF_MS` | `250` | no | Base delay between retry attempts, doubled each time. Sized against the measured outage rather than guessed: the observed failure bursts lasted **~1.5 s** (a liveness kill of the single relay endpoint), and 250 ms doubling across 4 retries spans 250+500+1000+2000 = 3.75 s. Clamped to 10 s; a junk or zero value falls back to the default. |
 | `NOETL_EHDB_EVENTLOG_MIRROR_QUEUE_CAPACITY` | `512` | no | Queue depth in **batches** (one `emit_events` call each), so ~40 Muno turns of headroom.  Sized to absorb a burst, not to hide a stall: past this the producer is meant to feel it, because a queue deep enough never to push back is one whose lag can exceed the parity window with nothing noticing.  A junk value falls back to the default rather than producing a zero-capacity queue. |
 | `NOETL_EHDB_EVENTLOG_MIRROR_ENQUEUE_TIMEOUT_MS` | `5000` | no | How long the emit path waits for room before falling back to inline delivery.  Matches the inline relay's own timeout, so the worst case a caller can see is unchanged from the synchronous mirror. |
 | `NOETL_EHDB_EVENTLOG_MIRROR_DRAIN_MAX_BATCHES` | `64` | no | Most batches one drain pass takes off the queue before delivering.  Bounds how large one execution's coalesced request can grow, so a deep queue cannot build a request past the tier's page cap.  The coalescing is what finally gives the batch-capable tier append (ehdb#317) multi-record work — it was measured inert under the synchronous mirror. |
@@ -468,6 +470,33 @@ only the data checks.  Read it to know *what was compared*; read `matched` /
 `authoritative_count` / `divergences` to know *whether it agreed*.  A soak that
 produced no `divergent` verdict **and** no `match` verdict has measured nothing:
 require positive matches, sampled from more than one replica.
+
+**The mirror outcome metrics — `dropped` is the loss counter**
+([ai-meta#320](https://github.com/noetl/ai-meta/issues/320)).  `noetl_ehdb_eventlog_mirror_total{outcome}`
+is one sample per **batch**, and the closed set is now
+`mirrored` / `recovered` / `dropped` / `unconfigured` / `unavailable` / `degraded`,
+all pinned at 0.
+
+| outcome | means |
+| :-- | :-- |
+| `mirrored` | delivered on the first attempt |
+| `recovered` | delivered on a retry — a flapping relay stays visible instead of reading as healthy |
+| **`dropped`** | **retries exhausted; these authoritative events will never reach the tier** |
+| `unconfigured` | 501/405 — a rollout state, deliberately **not** retried |
+| `unavailable` / `degraded` | terminal only when `..._MAX_RETRIES=0`; otherwise counted per-attempt on `noetl_ehdb_eventlog_mirror_attempt_total{outcome}` |
+
+⚠⚠ **Why this counter had to exist.**  Before it, a discarded batch was filed under
+`unavailable`, which reads like a transport blip rather than data loss — and **none of
+the 18 prod alert policies referenced it**.  All four mirror alerts watch
+`..._mirror_queue_total` (queue-full, stalled, shutdown-abandoned) or the lag histogram,
+i.e. **the enqueue ladder that the module header documents as "never a drop"**, and not
+the delivery step that actually drops.  The queue read perfectly healthy for days while
+events were being lost.  The alert to add is
+`increase(noetl_ehdb_eventlog_mirror_total{outcome="dropped"}[10m]) > 0`.
+
+A drop also logs at **`error`** level with the `event_ids`, so a loss is repairable from
+logs via `POST /api/ehdb/repair/executions/{id}` rather than only discoverable by
+diffing both stores afterwards.
 
 **`POST /api/ehdb/repair/executions/{execution_id}` — scoped tier repair**
 ([ai-meta#313](https://github.com/noetl/ai-meta/issues/313) /
