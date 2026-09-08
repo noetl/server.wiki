@@ -139,3 +139,4 @@ The migration cadence is driven by the broader [Appendix H roadmap](https://noet
 [src-playbook]: https://github.com/noetl/server/tree/main/src/playbook
 [src-crypto]: https://github.com/noetl/server/tree/main/src/crypto
 - [Sharding and Owner Routing](Sharding-And-Owner-Routing) — the partition table, and why a failed forward is a 503 (noetl/ai-meta#332)
+- [Embedded EHDB Shadow](Embedded-EHDB-Shadow) — the in-process engine, default-off, serving nothing (noetl/ai-meta#332 step 5)
