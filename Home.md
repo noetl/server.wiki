@@ -138,3 +138,4 @@ The migration cadence is driven by the broader [Appendix H roadmap](https://noet
 [src-nats]: https://github.com/noetl/server/tree/main/src/nats
 [src-playbook]: https://github.com/noetl/server/tree/main/src/playbook
 [src-crypto]: https://github.com/noetl/server/tree/main/src/crypto
+- [Sharding and Owner Routing](Sharding-And-Owner-Routing) — the partition table, and why a failed forward is a 503 (noetl/ai-meta#332)
