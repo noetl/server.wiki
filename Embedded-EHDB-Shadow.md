@@ -92,6 +92,66 @@ a scrape without knowing this. It is the same absent-vs-zero trap the pinned
 series exist to defuse, one level up: pinning makes the *series* present, but
 it cannot make the *engine* opened.
 
+## The fix — hook moved to the `emit_events` chokepoint (v3.106.1)
+
+[noetl/server#420](https://github.com/noetl/server/pull/420), 2026-09-08.
+`shadow_append` now sits in `handlers::event_write::emit_events`, **beside
+`mirror_rows`**, and inherits that call site's two properties verbatim:
+
+- **after** terminal dedup and chain stamping ⇒ `rows` is exactly the set that
+  becomes authoritative;
+- **before** the publish/insert fork ⇒ one call site covers both sides of the
+  CQRS gate, so the gate-off branch cannot rot separately.
+
+It was **removed** from `project_events`, not duplicated. With the gate on, an
+event passes `emit_events` and *then* reaches the materializer; two hooks would
+append it twice and report a divergence the engine did not cause — a
+self-inflicted finding on the one signal the shadow exists to provide.
+
+### Why the tests read the source
+
+`emit_events` needs an `AppState` and a live pool, so it cannot be driven from a
+unit test. The tempting alternative — call `shadow_append` directly and assert
+it appends — passes whether or not anything on the write path calls it. That is
+the mistake this whole page documents, one level up. So four guards read the
+call site, and each was **proven to fail** when it should:
+
+| mutation | caught by |
+| :-- | :-- |
+| delete the call from `emit_events` | all four guards |
+| move it past the publish/insert fork | the ordering guard |
+| give `shadow_append` a return type | the serving-path guard |
+| re-add the second hook in `project_events` | the one-call-site guard |
+
+Zero compile errors across the set, so each result is a real verdict rather
+than a build failure misread as a catch. Every guard asserts its own extraction
+first — body size plus the presence of the fork — because a slice that came back
+empty would make all of them pass over zero bytes.
+
+⚠ One guard was wrong on first write: it counted **6** call sites, matching its
+own assertion strings. It now reads only the non-test region. A guard that
+matches its own text is the recurring failure on this repo, and it recurred here.
+
+### ⚠ How to read the storage gate
+
+`should_seal()` fires at **1024 records or 8 MiB**. At prod's ~550 events/day
+the shadow touches disk roughly **every two days** (~2 MB per part) and buffers
+in memory until then, with manifest retain capped at 32.
+
+So **`du` legitimately reads ~0 for days while `agreed` climbs.** An empty
+directory is not evidence the shadow is idle — judge reachability by `opened=1`
+and `agreed > 0`, never by the directory.
+
+⚠⚠ And **`df` is the wrong instrument entirely**: it reports the *node's*
+overlay (94.3 GB, 12% used), not the pod's 1 GiB `ephemeral-storage` quota,
+which the kubelet enforces against the container's writable layer. `df` would
+report ~83 GB free with the pod one byte from eviction. The gate measures
+`du -sk /data/ehdb-embedded`.
+
+For scale: the cluster-autoscaler evicted the armed pod **41 minutes** after it
+started, as routine node consolidation — so the ephemeral layer is reset far
+more often than a 1 GiB budget could ever fill at this rate.
+
 ## Why the armed shadow read all-zero for 25 minutes
 
 Not a defect. **The window contained no user traffic**, and only user traffic
