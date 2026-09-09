@@ -92,6 +92,54 @@ a scrape without knowing this. It is the same absent-vs-zero trap the pinned
 series exist to defuse, one level up: pinning makes the *series* present, but
 it cannot make the *engine* opened.
 
+## ✅ Result — reachable and agreeing on prod (v3.106.1, 2026-09-09)
+
+Deployed by digest (`sha256:e9b11d97…`, AR, linux/amd64). The full-object
+`kubectl diff --server-side` before the apply had **exactly one spec
+difference — the image digest**; volumes, mounts, containers, resources,
+probes, replicas and all 61 env vars identical, no PVC to be missing, and
+pod-template annotations unchanged, so the roll was driven by the image alone.
+
+The first hourly execution after the roll exercised it:
+
+| signal | value |
+| :-- | :-- |
+| `opened` | **1** |
+| `agreed` | **12** batches |
+| `diverged` | **0** |
+| `append_failed` | **0** |
+| `du -sk /data/ehdb-embedded` | **44 KB, flat** (0% of the 1 GiB quota) |
+| serving | 0 restarts, 0 ERROR, 0 panic, execution terminal in ~5 s |
+
+⚠ In that same window `publish_skipped{system_execution}` was **22**. Those are
+precisely the events the old call site could not see, and the shadow recorded 12
+agreed batches over them — the fix, demonstrated rather than asserted.
+
+The directory the previous build never created now exists, and its contents
+confirm two things at once:
+
+```
+/data/ehdb-embedded/substrate/FORMAT_VERSION      <- the format gate ran and passed at open
+/data/ehdb-embedded/local/parts/d1_event_log
+```
+
+### ⚠ Correcting the storage prediction
+
+This page previously said `du` would read **~0 for days**. It read **44 KB
+immediately, then stayed flat**. Both observations are consistent, and the
+distinction is the useful part:
+
+- **44 KB is the engine's fixed structure** — format marker, manifest,
+  directories — written once at open.
+- **Part data** is what waits for `should_seal()` (1024 records / 8 MiB).
+
+So the healthy signature is *nonzero but flat*, and real growth would appear as
+a **step roughly every two days**, not a ramp. A reader expecting a literal zero
+would have mistaken a correct 44 KB for a problem; a reader expecting a ramp
+would miss a step.
+
+Rollback remains one command — `set image` back to the previous digest.
+
 ## The fix — hook moved to the `emit_events` chokepoint (v3.106.1)
 
 [noetl/server#420](https://github.com/noetl/server/pull/420), 2026-09-08.
