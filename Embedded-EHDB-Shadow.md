@@ -92,6 +92,55 @@ a scrape without knowing this. It is the same absent-vs-zero trap the pinned
 series exist to defuse, one level up: pinning makes the *series* present, but
 it cannot make the *engine* opened.
 
+## ⚠⚠ On prod the shadow is on a path the traffic does not take
+
+**Found within the first hour of arming, and it invalidates the agreement
+measurement — not the arming.**
+
+`shadow_append` is called from `services::internal::project_events`. This
+module's own header says what that means:
+
+> The two **sink** writers — `handlers::internal::events_materialize` and
+> `services::internal::project_events` — are NOT routed here: they ARE the
+> materializer, the one path that writes when the gate is on.
+
+So the hook sits on the **gate-on** writer. With the CQRS gate **off** — which
+is prod's configuration — `handle_event` writes through
+`event_write::emit_events`, a synchronous INSERT that never reaches
+`project_events` and therefore never reaches the shadow.
+
+The evidence, from one hourly scheduled execution after arming:
+
+| | observed |
+| :-- | :-- |
+| events persisted for execution `355880007697965056` | **23**, logged by `handlers::events` |
+| `noetl_events_projected_total` | **0**, unchanged |
+| `noetl_events_materialized_total` | **0** (materializer off) |
+| `ehdb_embedded` log lines | **0** |
+| all six `noetl_ehdb_embedded_shadow_total` series | **0** |
+
+Kind validated `agreed=24` because kind exercised `project_events`. Prod does
+not. **This is a configuration difference, not a code difference** — the same
+binary, the same flag, a different reachable writer. It is the
+[noetl/ai-meta#326](https://github.com/noetl/ai-meta/issues/326) lesson landing
+a second time: *which writer is reachable is a config question*, and validating
+on kind cannot answer it.
+
+⚠ The trap it sets is that **the armed shadow's output is indistinguishable
+from a healthy one**: `agreed=0, diverged=0, append_failed=0` is exactly what a
+correct, quiet shadow reports. Left unexamined it would have been written up as
+"prod agrees, zero divergence" — a clean result computed over an empty
+population. Publish the denominator: here the denominator is **zero appends**,
+and no agreement claim can rest on it.
+
+The flag stays armed: nothing is unsafe, no divergence exists to act on, and it
+still captures whatever minority traffic does reach `project_events`. But the
+hook must move to `event_write::emit_events` — the header calls it "the one
+server-side chokepoint every server-originated event passes through" — before
+any agreement number from prod means anything. That is a code change and a
+release, tracked on
+[noetl/ai-meta#332](https://github.com/noetl/ai-meta/issues/332).
+
 ## ⚠⚠ The default directory does not fail closed
 
 `DEFAULT_EMBEDDED_DIR` is documented in-code as landing "under `/data` so it
