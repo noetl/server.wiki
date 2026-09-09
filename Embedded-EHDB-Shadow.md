@@ -252,6 +252,78 @@ right.
 denominator is **zero appends**, and nothing about engine agreement follows
 from it either way.
 
+## N>1 routing and the persistent-volume prerequisite — validated in kind
+
+Off-prod, 2026-09-09, against `ghcr.io/noetl/server:3.106.1`. Prod untouched.
+
+### Ownership and forwarding at 2 shards — works
+
+A 2-replica StatefulSet with `NOETL_SHARD_INDEX_FROM_HOSTNAME`, so each pod
+derived its own index (0 and 1) from its ordinal. Six execution ids were sent to
+**both** shards:
+
+| | shard 0 | shard 1 |
+| :-- | :-- | :-- |
+| `owned_local` | 2 | 4 |
+| `forwarded_ok` | 4 | 2 |
+| `forwarded_terminus` | 2 | 4 |
+
+That solves to shard 0 owning 2 ids and shard 1 owning 4 — and the two pods
+**agree independently**: shard 0's `forwarded_ok` equals shard 1's
+`forwarded_terminus`, and vice versa. Every non-owner forwarded; every forward
+terminated at the owner in one hop.
+
+⚠ Ownership was deliberately **not** predicted by reimplementing `XxHash64` in
+the test harness. A wrong replica of the hash yields a confident wrong test. The
+invariant — *exactly one shard claims each id, and the other forwards to it* —
+is checkable without knowing the answer in advance, and it makes the two
+processes cross-check each other.
+
+### Fail-closed — works, and three signals agree
+
+Shard 1 was scaled away and the same six ids replayed at shard 0:
+
+- **4 × HTTP 503**, **2 × HTTP 200** — the same 2/4 split, derived by a wholly
+  different method than the metrics above;
+- `noetl_execution_affinity_total{outcome="forward_unavailable"} 4`;
+- `WARN execution-affinity: owner unreachable; FAILING CLOSED`.
+
+No orphaned id was processed locally. That is the property preventing a failed
+forward from forking the owning shard's event log.
+
+### Persistent volume — persistence *and* recovery
+
+With a `volumeClaimTemplate` and the engine at the prod default path
+`/data/ehdb-embedded`, now on a real device rather than the overlay:
+
+1. 40 events → `substrate/FORMAT_VERSION` and an active part written;
+2. the pod was **deleted**, simulating the node consolidation that wipes
+   ephemeral storage;
+3. **md5 of every file identical** afterwards, same PV rebound;
+4. the engine **reopened on pre-existing data** — the `FORMAT_VERSION` gate
+   passed against state it had not created — and a second round gave
+   `opened=1 agreed=40 diverged=0 append_failed=0`.
+
+Step 4 is the one that matters for serving: recovery, not merely persistence.
+
+### ⚠⚠ Why a volume cannot just be added to the current Deployment
+
+The prod server is a `Deployment` with `maxSurge: 1, maxUnavailable: 0`. Both
+obvious options are traps:
+
+- **RWO PVC** — the new pod starts before the old terminates and a ReadWriteOnce
+  disk cannot be mounted twice, so **every rollout deadlocks** until the progress
+  deadline fails it. Reads fine, cannot schedule.
+- **RWX PVC** — removes the deadlock *precisely by* letting both pods mount at
+  once, which puts two single-writer engines on one directory during every
+  rollout. This is the tempting option (smallest diff, keeps zero-downtime rolls)
+  and it is the wrong one.
+
+The target shape is therefore a StatefulSet with a `volumeClaimTemplate`, staged
+inert in [noetl/ops#303](https://github.com/noetl/ops/pull/303) and **not
+applied**. Mounting a volume does not make the engine authoritative; the serve
+flip remains a separate, gated change.
+
 ## ⚠⚠ The default directory does not fail closed
 
 `DEFAULT_EMBEDDED_DIR` is documented in-code as landing "under `/data` so it
