@@ -92,54 +92,57 @@ a scrape without knowing this. It is the same absent-vs-zero trap the pinned
 series exist to defuse, one level up: pinning makes the *series* present, but
 it cannot make the *engine* opened.
 
-## ⚠⚠ On prod the shadow is on a path the traffic does not take
+## Why the armed shadow read all-zero for 25 minutes
 
-**Found within the first hour of arming, and it invalidates the agreement
-measurement — not the arming.**
+Not a defect. **The window contained no user traffic**, and only user traffic
+reaches the shadow.
 
-`shadow_append` is called from `services::internal::project_events`. This
-module's own header says what that means:
+Over 14 samples across 25 minutes — including one complete hourly execution —
+every one of the six `noetl_ehdb_embedded_shadow_total` series stayed at 0, and
+so did `noetl_events_projected_total`. The metric built for exactly this
+question settles it:
 
-> The two **sink** writers — `handlers::internal::events_materialize` and
-> `services::internal::project_events` — are NOT routed here: they ARE the
-> materializer, the one path that writes when the gate is on.
+```
+noetl_event_ingest_publish_skipped_total{reason="gate_off"}          0
+noetl_event_ingest_publish_skipped_total{reason="no_transport"}      0
+noetl_event_ingest_publish_skipped_total{reason="system_execution"} 22
+noetl_event_ingest_published_total                              ABSENT
+```
 
-So the hook sits on the **gate-on** writer. With the CQRS gate **off** — which
-is prod's configuration — `handle_event` writes through
-`event_write::emit_events`, a synchronous INSERT that never reaches
-`project_events` and therefore never reaches the shadow.
+The chain: `NOETL_EVENT_INGEST_PUBLISH_ONLY=ON`, so `emit_events` normally
+publishes and `project_events` — where `shadow_append` lives — becomes the sole
+writer. But `should_publish` excludes **system executions** by design
+(`is_system_execution`: any catalog path under `system/`), and prod's hourly
+scheduled job is `system/orchestrate`. Those events fall through to the
+synchronous INSERT, never reach the materializer, and so never reach the
+shadow.
 
-The evidence, from one hourly scheduled execution after arming:
+So the shadow is wired correctly. It fires for **user** executions; the
+overnight window simply had none.
 
-| | observed |
-| :-- | :-- |
-| events persisted for execution `355880007697965056` | **23**, logged by `handlers::events` |
-| `noetl_events_projected_total` | **0**, unchanged |
-| `noetl_events_materialized_total` | **0** (materializer off) |
-| `ehdb_embedded` log lines | **0** |
-| all six `noetl_ehdb_embedded_shadow_total` series | **0** |
+⚠ **Do not "fix" this by moving the hook to `emit_events`.** That would capture
+system traffic too — traffic the CQRS design deliberately keeps off the
+materializer — and would make the shadow diverge from the writer it is meant to
+mirror. The hook is where it belongs; what is missing is a user execution.
 
-Kind validated `agreed=24` because kind exercised `project_events`. Prod does
-not. **This is a configuration difference, not a code difference** — the same
-binary, the same flag, a different reachable writer. It is the
-[noetl/ai-meta#326](https://github.com/noetl/ai-meta/issues/326) lesson landing
-a second time: *which writer is reachable is a config question*, and validating
-on kind cannot answer it.
+### The reading trap this sets
 
-⚠ The trap it sets is that **the armed shadow's output is indistinguishable
-from a healthy one**: `agreed=0, diverged=0, append_failed=0` is exactly what a
-correct, quiet shadow reports. Left unexamined it would have been written up as
-"prod agrees, zero divergence" — a clean result computed over an empty
-population. Publish the denominator: here the denominator is **zero appends**,
-and no agreement claim can rest on it.
+`agreed=0, diverged=0, append_failed=0` is byte-identical to what a healthy
+shadow reports on a quiet system. **`opened` is the only series that separates
+"never ran" from "ran and agreed"** — and it is easy to read past, because five
+of the six sit at 0 in the healthy case too.
 
-The flag stays armed: nothing is unsafe, no divergence exists to act on, and it
-still captures whatever minority traffic does reach `project_events`. But the
-hook must move to `event_write::emit_events` — the header calls it "the one
-server-side chokepoint every server-originated event passes through" — before
-any agreement number from prod means anything. That is a code change and a
-release, tracked on
-[noetl/ai-meta#332](https://github.com/noetl/ai-meta/issues/332).
+Two intermediate diagnoses were wrong before the metric settled it: first "the
+gate is off" (it is on — `gate_off = 0` proves it), then "the hook is on the
+wrong writer" (it is on the right one). Both were plausible readings of a
+correct observation, and both would have produced a confident wrong writeup.
+`publish_skipped_total{reason}` exists precisely because the publish counter
+alone cannot distinguish these cases — its own doc comment says so, and it was
+right.
+
+**Any agreement claim from prod must publish its denominator.** Here the
+denominator is **zero appends**, and nothing about engine agreement follows
+from it either way.
 
 ## ⚠⚠ The default directory does not fail closed
 
