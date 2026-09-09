@@ -69,6 +69,56 @@ dispatched execution still COMPLETED in ~5 s — serving unaffected.
 opened), `NOETL_EHDB_EMBEDDED` unset, dispatch COMPLETED, 0 ERROR lines, 0
 unexpected restarts.
 
+**Prod, flag ON — armed 2026-09-08** (`shastaratech-noetl-prod`, ns `noetl`,
+server v3.106.0). Env-only change, applied after a full-spec diff whose entire
+substance was two lines:
+
+```
+-  generation: 110
++  generation: 111
++        - name: NOETL_EHDB_EMBEDDED
++          value: "true"
+```
+
+The image digest sat on an unchanged line. Post-apply the whole live object was
+re-diffed against the before-snapshot: the only spec change was
+`env: len 60 -> 61`; `volumes: ['sm-secrets']` unchanged, image identical,
+rollout clean with 0 restarts and 0 ERROR lines.
+
+⚠ **The engine opens lazily**, on the first `shadow_append` — so a freshly
+rolled pod reports all six series at 0 until prod projects an event. That zero
+is *"not yet exercised"*, not *"broken"*, and the two are indistinguishable on
+a scrape without knowing this. It is the same absent-vs-zero trap the pinned
+series exist to defuse, one level up: pinning makes the *series* present, but
+it cannot make the *engine* opened.
+
+## ⚠⚠ The default directory does not fail closed
+
+`DEFAULT_EMBEDDED_DIR` is documented in-code as landing "under `/data` so it
+lands on a mounted volume when one exists and **fails loudly at open when it
+does not**". That second clause is false. `LocalFsSubstrate::new` calls
+`fs::create_dir_all`, so when no volume is mounted the engine silently creates
+the path on the container's **ephemeral writable layer** — and on prod that
+layer has a hard `ephemeral-storage` limit of **1Gi**, past which the kubelet
+**evicts the pod**. A shadow taking down serving is precisely what the rest of
+this design forbids.
+
+It is safe at the current rate, and the distinction matters: the safety comes
+from measurement, not from the guard the comment promises.
+
+| | measured |
+| :-- | :-- |
+| prod projection rate | 33 events / 97 min ≈ **500/day** |
+| disk touched per append | none — buffered until `writer.should_seal()` |
+| manifest growth | capped, `DEFAULT_MANIFEST_RETAIN = 32` |
+| ⇒ consumption | low single-digit **MB/day** against 1Gi |
+
+A pod restart clears the layer as well, so it never accumulates in practice.
+**If the rate rises, or a retention driver is added, mount a bounded
+`emptyDir` with a `sizeLimit` before trusting this again** — the write would
+then fail (and be swallowed into `append_failed`) instead of evicting the pod.
+Tracked as part of [noetl/ai-meta#332](https://github.com/noetl/ai-meta/issues/332).
+
 ⚠ **Full-spec `kubectl diff --server-side` against live before the apply**, per
 `agents/rules/apply-safety.md`. The entire diff was **two lines** — the image
 digest and the server-assigned `generation`. No phantom volume, no annotation
