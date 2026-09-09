@@ -324,6 +324,82 @@ inert in [noetl/ops#303](https://github.com/noetl/ops/pull/303) and **not
 applied**. Mounting a volume does not make the engine authoritative; the serve
 flip remains a separate, gated change.
 
+## The projection tier already has a read path — and it already works
+
+Surveyed 2026-09-09, read-only. Worth stating first because it reframes this whole
+page: the D1 embedded shadow documented here is **not** the most advanced read work
+in the server. `handlers/ehdb_projection_read.rs` (919 lines) has shipped a
+projection-tier (D3) read path with a four-mode ladder, enforced controls, and
+production instrumentation.
+
+### The modes, and a stale doc
+
+`NOETL_EHDB_PROJECTION_READ_SOURCE`: `postgres` (default) · `verify` · `tier` ·
+**`wal`**.
+
+⚠ The module's own doc comment lists only the first three. Prod runs **`wal`**, and
+read against the doc that looks like an unrecognised value silently resolving to
+`postgres`. It is not — `wal` is a real fourth variant in the parser. **The doc is
+stale, not the config.** Read the parser, not the prose.
+
+⚠⚠ `Wal` mode **does not consult Postgres at all** — "not as a source and not as a
+fallback. Every non-`Match` verdict refuses… the reconciler re-drives." This is the
+mechanism behind the 2026-09-09 no-op storm: `WAL chain incomplete; returning no-op`
+was this path *correctly refusing to serve a state that might be wrong*. The
+incident was a safety property working as designed, plus an unbounded re-drive.
+
+### Why it has never served, and why that is not a defect
+
+`noetl_ehdb_projection_read_total{served_tier} = 0`, `{spine_refused} = 12`.
+
+The cause is documented in `ehdb_projection_fold.rs` and matches
+[noetl/ai-meta#307](https://github.com/noetl/ai-meta/issues/307): recovery folded
+only from the worker's **in-memory state-builder index**, which holds *in-flight*
+executions and **evicts them on completion**, while the comparator asks about
+*completed* ones. Two components with incompatible lifetimes ⇒ **coverage ~0 by
+construction**. Nothing was broken.
+
+### The dark-launch already proves the tier can serve
+
+Prod runs `NOETL_EHDB_RECOVERY_SOURCE=verify` — attempt the tier when the spine
+refuses, record what it *would* have done, still refuse.
+
+| outcome | source | count |
+| :-- | :-- | --: |
+| `spine_incomplete` | spine | **24** |
+| `folded` | **tier** | **24** |
+| `fold_failed` | tier | 0 |
+
+**The tier folded 24 of 24 exactly where the incumbent refused 24 of 24.** The flip
+from `verify` to `tier` is one env var with that evidence behind it.
+
+### Projections are already served through the server API
+
+Three endpoints, all `200` against prod:
+
+- `/api/ehdb/projection-recovery/equivalence` — examined 25, agreed 25,
+  `equivalent: true`
+- `/api/ehdb/projection-fold/executions/{id}`
+- `/api/ehdb/projection-parity/executions/{id}` — `outcome: match`
+
+The fold endpoint returns **content-level** proof, not an id/type set:
+
+```
+postgres:                 applied_count=14  digest=a8073a05…  version=356166954710474752
+tier (ehdb_tier):         applied_count=14  digest=a8073a05…  version=356166954710474752
+digests_agree: true
+postgres_without_context: digest=ee7d11ed…      <- a DIFFERENT digest
+```
+
+That last line is a built-in negative control: the digest is provably sensitive to
+content, so `digests_agree: true` is a real claim rather than two trivially-equal
+values. Enforced positive controls ship here too —
+`noetl_ehdb_projection_control_total{result="expected"} = 248`, `unexpected = 0`
+across nine control kinds.
+
+⚠ Scope: these are comparator/diagnostic endpoints. The mainstream client APIs
+(`/api/executions`, `/api/execute`) still resolve from Postgres.
+
 ## ⚠⚠ The default directory does not fail closed
 
 `DEFAULT_EMBEDDED_DIR` is documented in-code as landing "under `/data` so it
