@@ -324,6 +324,65 @@ inert in [noetl/ops#303](https://github.com/noetl/ops/pull/303) and **not
 applied**. Mounting a volume does not make the engine authoritative; the serve
 flip remains a separate, gated change.
 
+## Cutover — recovery serving moved to the tier (2026-09-09)
+
+`NOETL_EHDB_RECOVERY_SOURCE` flipped `verify` -> **`tier`** on prod
+(`statefulset/noetl-server-rust-embedded`, v3.107.1). The tier now serves a
+recovery fold when the in-memory spine refuses, instead of only recording what it
+would have done.
+
+### Pre-flight
+
+| signal | value |
+| :-- | --: |
+| `recovery_fold_total{folded, source=tier}` | **42** |
+| `recovery_fold_total{spine_incomplete, source=spine}` | **42** |
+| `recovery_fold_total{fold_failed, *}` | **0** |
+| control series with `unexpected != 0` | **0** of 21 |
+
+Perfect 42/42 parity — the tier folded exactly where the incumbent refused. All 14
+fold series are **present and pinned**, so those zeros are real zeros rather than
+absent families.
+
+### The revert, rehearsed first
+
+Rehearsed in kind **before** the forward flip: setting `tier` moved the metric to
+`{mode="tier"}=1`, setting `verify` moved it back. That rehearsal also establishes
+how a revert is *confirmed* — the mode is published as a metric, so it is read back
+rather than assumed.
+
+```
+kubectl -n noetl set env statefulset/noetl-server-rust-embedded \
+  NOETL_EHDB_RECOVERY_SOURCE=verify
+# confirm: noetl_ehdb_recovery_source_info{mode="verify"} 1
+```
+
+Postgres is not what changes here. `tier` alters only where a **recovery fold**
+resolves its events; the write path and the authoritative store are untouched.
+
+### The diff
+
+Full-spec `kubectl diff --server-side` before applying showed three lines: the
+`last-applied` blob and `generation` (both mechanical) and `value: verify -> tier`.
+A structured whole-object comparison found **exactly one** spec difference. Image,
+`volumeClaimTemplates`, `volumeMounts` and the 62-var env count all unchanged.
+
+### Post-flip
+
+4/4 executions completed; submissions **0.3–0.4 s**; **no-op storm 0/min** (the
+2026-09-09 degradation signal was ~52/min); 0 ERROR; parity `divergent=0`; controls
+`unexpected=0`.
+
+### ⚠⚠ What this does NOT yet show
+
+`served_tier = 0` and `folded{source=tier} = 0` **on this pod**, over a **zero
+denominator**. Recovery fires only when the spine refuses, and a fresh pod with
+healthy in-flight executions never refuses — so those zeros mean *not yet
+exercised*, not *working*. The flip is justified by the **pre-flip 42/42**, not by a
+post-flip demonstration. Read `served_tier` only alongside a non-zero
+`spine_incomplete`; on its own it cannot distinguish a healthy tier from an
+unexercised one.
+
 ## The projection tier already has a read path — and it already works
 
 Surveyed 2026-09-09, read-only. Worth stating first because it reframes this whole
