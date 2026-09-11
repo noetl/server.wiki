@@ -324,6 +324,59 @@ inert in [noetl/ops#303](https://github.com/noetl/ops/pull/303) and **not
 applied**. Mounting a volume does not make the engine authoritative; the serve
 flip remains a separate, gated change.
 
+## Release v3.108.0 — D3 serve-on-behind, shipped inert (2026-09-10)
+
+[noetl/server#423](https://github.com/noetl/server/pull/423) merged as `06fcfe70`;
+semantic-release cut **v3.108.0** (minor, from `feat:`). AR digest
+`sha256:867b822f838bd54a9bc13069954f3ae337c836aa497759ba9a624574f6111daf`,
+GHCR `ghcr.io/noetl/server:3.108.0`.
+
+**Prod was not deployed.** It remains on v3.107.1 and the flag is not in its env.
+
+### What it does
+
+`wal_projection_state` now intercepts `StoredBehindSpine` behind
+`NOETL_EHDB_PROJECTION_SERVE_ON_BEHIND` (default **off**, strict `== "true"`) and
+serves the stored body when `ServeGrant::evaluate` issues a grant. The forward fold
+required no new code: `rebuild_state` already folds every event after
+`snap.version`, so returning the behind snapshot *is* the forward fold.
+
+The safety argument is the **bounded re-fold**. A behind snapshot cannot be checked
+against the fresh fold — the spine has moved on, so the digests differ for a
+legitimate reason. `grant_for_behind` re-folds truncated to the stored version and
+compares digests there; agreement proves the snapshot correct at its own watermark,
+and everything after it is replayed. Serving a behind snapshot without that check
+would be serving an unverified one.
+
+### ⚠⚠ An existing guard caught a real bug in the first draft
+
+`grant_for_behind` originally called `fold_spine_inner` directly.
+`recovery_reaches_the_spine_only_through_the_ladder` failed with *"a recovery path is
+reading the in-flight-only index directly again — which is the whole of
+ai-meta#307"*. It was right: the spine index evicts on completion, so the bounded
+verification would have refused for exactly the completed executions it needs to
+cover. It now goes through the ladder and truncates the ladder's events.
+
+⚠ The same guard then failed on the **doc comment**, which used the parenthesised
+`fold_spine_inner(` form. The comment was reworded rather than the guard weakened —
+though it is worth knowing the guard counts comments as call sites.
+
+### Verifying the flag is really in the build
+
+| build | `SERVE_ON_BEHIND` in binary | `RECOVERY_SOURCE` (control) |
+| :-- | --: | --: |
+| 3.108.0 | **1** | 1 |
+| 3.107.1 | **0** | 1 |
+
+The control fires in **both**, which is what makes the `0` meaningful: without it,
+"0 occurrences" is indistinguishable from a grep that does not work.
+
+### Not yet proven
+
+**Serve-under-lag** — the condition prod actually exhibits (11/11 `stored_behind_spine`)
+— has no evidence. It needs a kind harness that induces mirror lag against a build
+carrying the flag. The prod flip is gated on that.
+
 ## Cutover — recovery serving moved to the tier (2026-09-09)
 
 `NOETL_EHDB_RECOVERY_SOURCE` flipped `verify` -> **`tier`** on prod
