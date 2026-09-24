@@ -54,6 +54,43 @@ budget through `reconcile_decision(advanced = true)`. An execution that keeps
 receiving events and still never advances is the population the cap exists for.
 `mark()` still frees the budget — there it has done its job.
 
+## ⚠⚠ The cap counts POLLS, not minutes — and the poller does not tick at 8 s
+
+`NOETL_RECONCILE_MAX_NOOPS` is a count of **poller iterations**. "225 ≈ 30 minutes"
+is true only while the loop actually ticks every 8 s, and that is a *copy of
+reality*, not a property.
+
+Measured on prod 2026-09-24 on v3.112.8, by two independent signals over the same
+299 s window:
+
+| signal | ticks observed | expected at 8 s |
+| :-- | :-- | :-- |
+| `noetl_orchestrate_in_flight_oldest_seconds` changing | 1 | 37 |
+| the per-tick `held past the stale threshold` warn | 1 | 37 |
+
+So the real interval was **~299 s, about 37x slower than designed**, and 225 polls
+would take **18.7 hours** rather than 30 minutes.
+
+**Why.** The loop awaits every active execution's drive **sequentially**:
+
+```rust
+for execution_id in state.orch_cache.active_executions() {
+    let advanced = trigger_orchestrator_inner(&state, execution_id, i64::MAX, true).await;
+    ...
+}
+```
+
+In the same window `offserver_retry` advanced by 27 — one tick's worth — giving
+**~11 s per drive**. Drives are slow while the EHDB tier is unavailable
+(`EHDB cross-store parity: could not read the tier … outcome="ehdb_unavailable"`,
+recurring every ~2 min). This is self-reinforcing: more stuck executions make the
+tick slower, which pushes the cap further out of reach.
+
+⚠ **So a give-up counter of 0 does not by itself mean the budget is broken.**
+Check the tick rate first — measure whether `in_flight_oldest_seconds` tracks the
+wall clock. Three consecutive fixes (#461, #462, #463) were aimed at budget resets
+while this was also true.
+
 ## How to tell whether the cap is working
 
 Read the counter, not the code:
