@@ -140,4 +140,5 @@ The migration cadence is driven by the broader [Appendix H roadmap](https://noet
 [src-crypto]: https://github.com/noetl/server/tree/main/src/crypto
 - [Sharding and Owner Routing](Sharding-And-Owner-Routing) — the partition table, and why a failed forward is a 503 (noetl/ai-meta#332)
 - [Embedded EHDB Shadow](Embedded-EHDB-Shadow) — the in-process engine, default-off, serving nothing (noetl/ai-meta#332 step 5)
+- [The execution-partitioned chain store on the read path](execution-chain-store) — how the advance decision is made off the chain store, the guards, and why a behind snapshot is staleness rather than conflict.
 - [Reconcile give-up](reconcile-give-up) — the cap that bounds re-driving, the guards that keep it live, and how to tell whether it is firing (noetl/ai-meta#315)
