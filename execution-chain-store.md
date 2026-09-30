@@ -12,6 +12,20 @@ Source: [`src/handlers/chain_populate.rs`](https://github.com/noetl/server/blob/
 [`src/chain_advance.rs`](https://github.com/noetl/server/blob/main/src/chain_advance.rs),
 [`src/state.rs`](https://github.com/noetl/server/blob/main/src/state.rs).
 
+## ⚠⚠⚠ Status: NOT ARMED — rolled back 2026-09-30
+
+⚠⚠⚠ **ROLLED BACK 2026-09-30 00:10Z — the gates are NOT armed.** The 772/0 comparator reading was real but the window was too short; an hour later the same deployment read **13 divergences over 839 engagements (98.45%)** and all three vars were removed (env 67 → 64). The cause is a THIRD mechanism: an event commits into the MIDDLE of an `ORDER BY event_id` read, because a snowflake `event_id` is minted before insert so commit order is not id order ([noetl/ai-meta#362](https://github.com/noetl/ai-meta/issues/362)). Proven by position arithmetic — the store held at position 72 what the log holds at 73, one missing INTERIOR row. server v3.117.2 remains deployed and inert. 
+
+What this page describes is still what the code does; only the "armed in prod"
+state is withdrawn. The guards table below stands, and so does the StaleLog
+section — but note that **neither of those mechanisms is what failed prod.** A
+third one did, and it is not yet fixed.
+
+⚠ The lesson worth carrying off this page: a comparator denominator of 772 with 0
+failures was a real measurement over a window of minutes, against a mechanism with
+an inter-arrival of about an hour. **Volume is not duration.** Size the window to
+the phenomenon, not to convenience.
+
 ## The shape
 
 `LogSourcedChainSource::chain_for` answers one question — *what is this
