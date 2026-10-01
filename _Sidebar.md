@@ -34,3 +34,4 @@
 - [Sharding and Owner Routing](Sharding-And-Owner-Routing)
 - [Embedded EHDB Shadow](Embedded-EHDB-Shadow)
 - [execution-chain-store](execution-chain-store)
+* [Chain-certified fold skip](chain-certified-fold-skip)
