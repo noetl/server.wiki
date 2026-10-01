@@ -4,7 +4,56 @@ Spec: [noetl/ai-meta#366](https://github.com/noetl/ai-meta/issues/366).
 Landed by noetl/server#483 (timestamp normalisation), noetl/ehdb#379 (the
 in-engine certificate) and noetl/server#484 (this).
 
-**Default OFF. Not enabled on prod.**
+**Default OFF.** Enabled on prod once, on 2026-10-01, and **rolled back within
+the hour because it was inert** — see *Prod outcome* below before planning
+anything on top of this.
+
+## ⚠ Prod outcome, 2026-10-01: enabled, inert, rolled back
+
+Rolled v3.122.0 by digest (flag off, baseline matched: median 15s both sides,
+0 restarts), then enabled the flag. The reading after five executions:
+
+```
+observed=290  skipped=0  refolded=0  divergences=0  tracked=1
+```
+
+`observed` climbing proves the observer ran. `skipped` **and** `refolded` both
+zero proves **no fold decision happened at all** — `rebuild_or_skip` was never
+reached, so `rebuild_state` is never called on prod.
+
+**Why:** prod runs `NOETL_STATE_BUILDER=offserver`, which routes the drive from
+the execute-time descriptor with *zero `noetl.event` reads on the drive path*.
+`rebuild_state` reads `noetl.event` and folds, so the drive bypasses it. The
+function has four real callers; none is on prod's drive path.
+
+This is **not** the earlier "wired to a function with no callers" defect
+(noetl/server#485) — it is a function that is called, just not in this
+configuration.
+
+The flag was rolled back the same hour. Nothing diverged, no refusals rose, no
+latency change: an inert feature is correctness-safe, which is exactly why it
+needed a metric to be visible at all.
+
+`tracked=1` across five executions is terminal eviction working — each completed
+execution is dropped on its `playbook.completed`.
+
+### Why there is no worker-side consumer either
+
+Measured on the prod system pool (the pod that actually runs `offserver`):
+`cold_rebuild` is the **cheapest** outcome at 0.23 ms / 11 hops, everything a
+certificate could remove totals 16.4 s over 2d19h, and 87% of state-builder time
+is the `incomplete` outcome — a waiting problem a certificate cannot touch.
+`ExecutionChain::advance_to` also already short-circuits an unchanged chain via
+`head_event_id`, which is the same O(1) test more cheaply.
+
+Decision and the conditions that would reopen it:
+[noetl/ai-meta#367](https://github.com/noetl/ai-meta/issues/367). Numbers:
+[Off-server state builder cost](https://github.com/noetl/worker/wiki/offserver-state-builder-cost).
+
+### If you want this live
+
+The server-side consumer is merged, guarded and ready. It becomes useful the
+moment prod stops running `offserver` — no code change needed, just the flag.
 
 ## What it does
 
@@ -91,6 +140,22 @@ chain advanced, cached-ahead, same-length-different-digest, uncalibrated
 roller, revalidation due, and any prior divergence **all** fall back to a real
 fold. The same-length-different-digest case is the dangerous one: a length-only
 check would call it valid and serve state for a chain that diverged.
+
+## Metrics — read `observed` beside `skipped`
+
+`noetl_chain_cert_decisions_total{outcome}` (9 outcomes),
+`noetl_chain_cert_observed_total`, `noetl_chain_cert_divergences_total`,
+`noetl_chain_cert_tracked_executions`. All pinned at zero by
+`init_chain_cert_series`.
+
+| `observed` | `skipped` | meaning |
+| --: | --: | :-- |
+| 0 | 0 | flag off, or no traffic |
+| >0 | **0** | **flag on and inert** — what happened on 2026-10-01 |
+| >0 | >0 | working |
+
+`skipped` alone cannot separate the first two. This pairing is the only reason
+the inert run was diagnosed in minutes instead of being recorded as a clean ramp.
 
 ## Rollback
 
