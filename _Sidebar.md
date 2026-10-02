@@ -9,6 +9,7 @@
 - [API surface](api-surface)
 - [Runtime shape (compiled + plug-in ring)](runtime-shape)
 - [Cursor / claim loop mode](cursor-loop-mode)
+- [Static guards](static-guards)
 
 ### Design
 
