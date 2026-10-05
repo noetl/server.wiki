@@ -16,11 +16,20 @@ checks for had already happened at least once.
 
 ## Why they are tests and not CI scripts
 
-No `cargo test` runs in CI on any NoETL Rust repo
-([noetl/ai-meta#232](https://github.com/noetl/ai-meta/issues/232)), so these
-guards only fire when someone runs the suite locally or a release workflow does.
-That is a known gap, not a design choice. `playbooks/drift-audit.sh` in ai-meta
-mechanises some of the same checks precisely because it has a runner.
+⚠ **Corrected 2026-10-05.** This section used to say no `cargo test` runs in CI on
+any NoETL Rust repo, citing
+[noetl/ai-meta#232](https://github.com/noetl/ai-meta/issues/232). That stopped being
+true: #232 was closed on 2026-10-02, and `test.yml` here runs
+`cargo test --all-targets` on **every pull request** — the guards below gate merges.
+
+So they are tests rather than CI scripts for a better reason than "there is no
+runner": a guard that lives beside the thing it guards moves with it. A CI script
+reading `src/` from outside drifts the moment a file is renamed, and nothing fails
+until someone notices the script matched zero sites.
+
+`playbooks/drift-audit.sh` in ai-meta still mechanises some of the same classes,
+because it can see **across** repos and against the cluster, which a `#[test]`
+cannot.
 
 ## The guards
 
@@ -52,6 +61,56 @@ mechanises some of the same checks precisely because it has a runner.
 | `gating_the_sink_mirror_did_not_break_the_insert_registry` | A feature gate silently emptying the registry. |
 | `the_guards_truncation_point_hides_no_production_code` | **The precondition the two count-comparing guards above depend on.** See below. |
 | `every_send_error_kind_is_pinned_at_zero` | An unpinned error label — same absent-is-not-zero hazard as above. |
+
+### `handlers/ehdb_projection_serve.rs` + `handlers/ehdb_embedded.rs` — pinned label sets
+
+Added 2026-10-05 ([noetl/ai-meta#415](https://github.com/noetl/ai-meta/issues/415)).
+
+| guard | prevents |
+| :-- | :-- |
+| `every_refuse_reason_is_pinned_and_distinct` | a `RefuseReason` variant whose label is not in `PROJECTION_SERVE_REFUSALS`, so its series stays absent while the other four read 0 |
+| `every_shadow_outcome_is_pinned_and_nothing_is_pinned_that_cannot_fire` | the same for `ShadowVerdict` **plus** the three labels callers pass as literals (`opened`, `open_failed`, `append_failed`) |
+| `every_read_outcome_is_pinned_and_nothing_is_pinned_that_cannot_fire` | the same for `ReadVerdict`, **plus** a source assertion that the verify handler still records `engine_unavailable` |
+
+Each uses a **total `match`**, so a new variant fails the build here rather than
+quietly adding an unpinned label. Each also asserts the **reverse** direction —
+nothing pinned that no caller can produce.
+
+#### ⭐ The reverse direction found a live bug on its first run
+
+`EMBEDDED_READ_OUTCOMES` pins four values. `ReadVerdict::label()` produces three. The
+fourth, `engine_unavailable`, existed in exactly two places: that const, and a JSON
+response body in `ehdb_embedded_verify`. **That arm returned early without touching
+the metric**, and the only other call site passes `verdict.label()`, which cannot
+produce it.
+
+So `noetl_ehdb_embedded_read_total{outcome="engine_unavailable"}` was registered,
+pinned at 0, and could never increment — telling anyone who read it that the embedded
+engine was always available, while the condition it names did happen (flag off, or
+the open failed).
+
+**A pinned series nothing can increment is worse than an absent one: absence at least
+prompts the question.** That is why the reverse assertion is not symmetry for its own
+sake, and why the read guard reaches into the handler's *source* — what regressed is
+a missing **call**, and only a call-site assertion can see a missing call.
+
+## Hazard 3 — a mutation battery where no mutant was applied
+
+The six-mutation battery for the guards above reported **5 of 5 FIRES** on its first
+run and was worthless. The shell helper never forwarded its arguments to `python3 -c`,
+so **no mutation was applied**; the non-zero exits came from a `sed` that changed an
+array's declared length without changing its contents, i.e. from `E0308`.
+
+Two later mutants had the same shape in reverse — value removed, length left alone.
+
+**A mutant that fails to COMPILE proves nothing about the guard.** A battery here must:
+
+- assert the mutation applied (the applier prints `MUTATED`, or the case is skipped
+  and reported as not-applied);
+- count compile errors separately and require **0**;
+- establish a GREEN baseline first, one filter at a time — `cargo test --lib a b c`
+  is a usage error, not three tests, and reads as a failing baseline, which makes
+  every mutant look caught.
 
 ## Hazard 1 — `split("#[cfg(test)]")` truncation
 
