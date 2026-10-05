@@ -382,6 +382,68 @@ like an idle system and only this gauge separates the two);
 All pinned at 0 unconditionally.
 
 
+### Dead-letter listing — noetl/ai-meta#422
+
+**New endpoint, v3.123.0** — `GET /api/internal/events/dead-letter`
+(noetl/server#495). The sibling `POST` on the same path parks events; this reads them
+back. Until it existed the table was **write-only**: the only other `SELECT` read back
+the rows an insert had just written, to decide whether the caller may ack, which is
+durability confirmation rather than a reader.
+
+```
+GET /api/internal/events/dead-letter?execution_id=<id>&include_resolved=<bool>&limit=<1..1000>
+→ { outstanding, returned, limit, rows }
+```
+
+| field | meaning |
+| :-- | :-- |
+| `outstanding` | **total** unresolved rows in the table, ignoring `limit` and `execution_id` |
+| `returned` | rows in this response |
+| `limit` | the limit actually applied, after clamping to `1..=1000` (default 100) |
+| `rows` | `execution_id, event_id, catalog_id, event_type, node_name, reason, parked_by, parked_at, resolved_at` |
+
+`outstanding` is reported separately **on purpose**: a list truncated by `limit` tells
+you what you can see, not how much there is, and the failure this table exists for is a
+backlog nobody noticed. It is the first query to use
+`idx_event_dead_letter_outstanding`, the partial index on
+`parked_at DESC WHERE resolved_at IS NULL`.
+
+#### ⚠⚠ No `payload`, and that is the security design
+
+A parked row carries the raw event payload, and an event payload can carry **resolved
+credential values** — which is why every response surfacing execution state goes
+through the response-boundary scrub. This listing does not wire a reader through scrub:
+**it does not read the column at all.** The cheapest way to be certain a credential
+cannot leak through a response is for the response never to contain the field.
+
+Enforced by `the_listing_select_never_reads_payload`, which asserts the column constant
+**and** the serialised struct — adding the field to only one would still change what
+reaches a client — and which checks the constant parses to 9 columns before asserting
+what is absent, so a truncated constant cannot satisfy it vacuously.
+
+The consequence is deliberate: **enough to triage, not enough to replay.** `reason` plus
+`event_type` identifies the poison class. Reconstructing an event needs the payload, and
+that is a separate decision with its own scrub design — tracked on
+[noetl/ai-meta#422](https://github.com/noetl/ai-meta/issues/422) together with a
+`/metrics` gauge for the backlog, which does not exist yet (you can *ask* for
+`outstanding`; nothing publishes it, so nothing can alert on it).
+
+#### Auth
+
+`RequireInternalApiToken`, identical to the writer, because it **enumerates execution
+ids**. Registered on the same route in the same router group, so it also inherits that
+group's `auth_gate::gate` layer. No new auth posture — compare
+[noetl/ai-meta#303](https://github.com/noetl/ai-meta/issues/303), where an enumerating
+endpoint answered 200 with decrypted data and no `Authorization` header.
+
+#### When it returns anything
+
+`NOETL_MATERIALIZER_DEAD_LETTER` is **off on every prod workload**, so nothing is parked
+and this returns `outstanding: 0`. That flag changes delivery guarantees — an event that
+would be redelivered for ever is instead acked and parked — so arming it is a deliberate
+decision, and the recorded sequencing is **build the reader first**, which this is half
+of.
+
 ### Mirror repair sweep — noetl/ai-meta#342
 
 Added here 2026-10-04. These four were read by the binary and documented nowhere,
