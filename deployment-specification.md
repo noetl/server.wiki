@@ -382,6 +382,49 @@ like an idle system and only this gauge separates the two);
 All pinned at 0 unconditionally.
 
 
+### Mirror repair sweep — noetl/ai-meta#342
+
+Added here 2026-10-04. These four were read by the binary and documented nowhere,
+which Rule 2a forbids; `drift-audit.sh env-docs` reported them.
+
+⚠⚠ **`NOETL_EHDB_MIRROR_REPAIR_SWEEP=true` is LIVE on prod** (on
+`StatefulSet/noetl-server-rust-embedded`), so this is an armed background writer
+that had no row on this page. The module header says it "deploys inert and arming
+is a separate, reversible step" — the arming happened and was not written down.
+
+⚠ And it is currently **unobservable**: every metric this sweep records comes from
+the server, whose pod has been scraped by nothing since 2026-09-09
+([noetl/ai-meta#410](https://github.com/noetl/ai-meta/issues/410)). Treat its
+counters as unknown rather than zero until that apply lands.
+
+| Variable | Default | Required | Notes |
+| :-- | :-- | :-- | :-- |
+| `NOETL_EHDB_MIRROR_REPAIR_SWEEP` | `false` (off) | no | **Arms the background tier-repair sweep.** Re-mirrors events the comparator reports absent from the EHDB event-log tier, reading Postgres (authoritative, never written here) and re-appending through the same `mirror_rows` chokepoint the live path uses. ⚠ Strict: `sweep_armed` is `matches!(raw.map(str::trim), Some("true"))`, so `1`, `yes`, `TRUE` and `on` all read as **off** — the armed state is unambiguous from a manifest. ⚠ The predicate is a pure function on purpose: the original test asserted only that the parse agreed with the env, which *any* parse satisfies including one armed by default, and a mutation flipping the default survived it. **Live on prod = `true`.** |
+| `NOETL_EHDB_MIRROR_REPAIR_INTERVAL_SECS` | `120` | no | Seconds between passes. Parsed by `env_u64`, which **discards 0 and non-numeric values and falls back to the default** (`.filter(|v| *v > 0)`) — so unlike the sampler below there is no "0 disables it" escape. Disabling is `SWEEP=false`. |
+| `NOETL_EHDB_MIRROR_REPAIR_MAX_PER_PASS` | `25` | no | Maximum executions repaired per pass. The cap exists because unbounded repair against a `primary`-serving tier is its own hazard. |
+| `NOETL_EHDB_MIRROR_REPAIR_LOOKBACK_MINS` | `180` | no | How far back each scan looks for executions to check. Bounded for the same reason. |
+
+A fifth knob is **deliberately not an env var**: the in-memory hint set is capped at
+`HINT_CAPACITY = 4096` in code. It is a latency hint, not the correctness mechanism —
+if the process dies or the set overflows the scan still finds the gap, because the
+gap *is* the record. Making it durable would create a second source of truth about
+work the data already implies.
+
+### Chain root-invariant sampler — noetl/ai-meta#362
+
+Added here 2026-10-04, same Rule 2a gap.
+
+| Variable | Default | Required | Notes |
+| :-- | :-- | :-- | :-- |
+| `NOETL_CHAIN_INVARIANT_SAMPLE_SECS` | `300` | no | Interval for the background sampler publishing how many executions have one root, multiple roots, or none, as `noetl_chain_root_invariant` labelled by kind. ⭐ **`0` disables it** — an off switch that is not a code change. It also publishes a sampled-at marker, because a gauge with no freshness marker reads identically whether it was written a second ago or the sampler died an hour ago. Exists because the equivalent endpoint sits behind the internal-token gate and the image carries no `curl`, which made the number unmeasurable on prod; this puts it on the unauthenticated `/metrics` surface where the other signals live. |
+| `NOETL_CHAIN_INVARIANT_WINDOW_HOURS` | `168` (7 days) | no | How far back each sample counts, **clamped to 1..=9600** (400 days), so a mistyped value cannot turn one grouped query into a full-table scan. Costs one grouped query per interval. |
+
+### References in state
+
+| Variable | Default | Required | Notes |
+| :-- | :-- | :-- | :-- |
+| `NOETL_REFS_IN_STATE` | **`true`** | no | **References-in-state** ([noetl/ai-meta#115](https://github.com/noetl/ai-meta/issues/115) Phase 1, from #101). When true the orchestrator stops resolving over-budget result references back to inline data: it keeps the reference plus an `extracted` predicate block, and the `_ref`/`_store` locator accessors, on the event — so state and command context carry references rather than bulk payloads. A 1.7 MB step output no longer balloons every `command.issued`, and drive state stays bounded. The orchestrator evaluates `when:`/`set:` off the small `extracted` block; the worker resolves the full reference at render time only for inputs that bind the bulk. ⚠ Mapped by `envy` from the struct field, **not** a literal `env::var`, which is why a read-set scan grepping `env::var` misses it — the same undercount that made the August server read-set read 56 instead of 152. Set `false` to revert to resolve-inline. Prod sets it nowhere, so prod runs the `true` default. |
+
 ### EHDB projection tier (tier 2) — noetl/ai-meta#265
 
 **Built, kind-gated, and NOT serving anywhere.** Every variable below is
