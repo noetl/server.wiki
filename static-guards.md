@@ -48,6 +48,50 @@ cannot.
 | `the_runtime_proof_is_the_ramps_skipped_counter` | Treating `observed>0` as success. The pass condition is `observed>0 AND skipped incrementing`; `observed>0, skipped=0` is inert, which is a **failure**. |
 | `splitting_on_cfg_test_hides_code_that_whole_file_scanning_sees` | Reintroducing the truncation idiom in this file. See below. |
 
+### `db/queries/catalog.rs` — the catalog listing shape
+
+| guard | prevents |
+| :-- | :-- |
+| `the_kind_filter_is_case_insensitive_on_both_the_column_and_the_parameter` | A case-sensitive `kind` filter. ⚠ The failure is a **partial** result, not an empty one — see below. Asserts `LOWER(kind) = $1` across all four row-source shapes **and** that both bind sites take the lowercased value, because fixing either half alone is still wrong. |
+| `a_listing_selects_no_heavy_column_verbatim` | A listing paying for a body it discards. Asserts the **property**, not the column names already fixed. |
+| `latest_only_and_the_filters_apply_to_both_the_count_and_the_page` | The count and the page disagreeing about what "matching" means. |
+
+#### The partial-result failure mode
+
+`/api/catalog/list` filtered `kind` case-sensitively while the column holds **both**
+spellings. Measured on prod 2026-10-06 across 1,527 rows:
+
+| `kind` stored | rows |
+| :-- | --: |
+| `'Playbook'` | **875** |
+| `'playbook'` | **650** |
+| `'mcp'` | 2 |
+
+So `{"resource_type":"playbook"}` returned **650 of 1,525** playbooks and
+`"Playbook"` returned **875**.
+
+⚠ **Neither returned zero, and that is why it survived four months.** An empty
+result gets reported as a bug; a 43%-complete one gets believed. Nothing in
+`tests/` mentioned `resource_type` — 0 of 27 files — and the pre-existing shape
+guard asserted `page.contains("kind = $1")`, which **pinned the buggy predicate as
+correct** while passing `Some("Playbook")` to it.
+
+Cause was two halves, each insufficient alone:
+
+1. `register` has lowercased unconditionally since `f0301e86` (2026-06-09), but that
+   fix normalised future writes and **never backfilled**, so earlier rows keep the
+   capitalised spelling.
+2. The listing predicate bound the caller's string verbatim.
+
+Fixing only the predicate makes a caller sending `Playbook` match **nothing**;
+fixing only the parameter still misses the 875 legacy rows. `ingress.rs` already had
+this right — `WHERE LOWER(kind) = 'subscription'` was the only `LOWER(kind)` in the
+tree.
+
+⚠ If an index on `kind` is ever added it must be `ON noetl.catalog (LOWER(kind))`.
+There is none today — the table carries only the PK and `UNIQUE (path, version)` —
+so the function call costs nothing at present.
+
 ### `handlers/ehdb_eventlog_mirror.rs` — the mirror and insert registry
 
 | guard | prevents |
@@ -210,6 +254,42 @@ the "print the denominator" rule from
   `every_privileged_router_is_gated_in_main` reported 12 routers ungated. Nothing
   was ungated — the guard failed closed, correctly. Use
   `rustfmt --edition 2021 --check <file>` on the file you touched.
+
+## Hazard 4 — a guard that counts its own assertion messages
+
+A source-scanning guard that reads its whole file with `include_str!` and counts a
+needle will also count the needle **inside its own assertion messages**, because
+those messages name it verbatim.
+
+Concretely, from the catalog kind-filter guard:
+
+```rust
+let src = include_str!("catalog.rs");                 // the WHOLE file
+let n = src.matches("kind_lower.as_deref()").count();
+assert_eq!(n, 2, "...found {n} uses of kind_lower.as_deref()");
+//                                       ^^^^^^^^^^^^^^^^^^^^ counted too
+```
+
+It reported **4 uses where the code has 2** and failed with the fix correctly in
+place. The symptom is the opposite of the usual one: not a false pass, but a false
+*failure* that invites "relaxing" a correct assertion until it agrees with the
+miscount.
+
+**The fix is to slice, and to slice with `rfind`.** Cutting at the *last*
+`#[cfg(test)]` rather than the first, because `catalog.rs` has an earlier
+`#[cfg(test)]` block with real code after it — so Hazard 1's `split(..).next()`
+idiom would discard part of the region being measured and still report a plausible
+number. Then assert the slice is plausibly large before using it:
+
+```rust
+let whole = include_str!("catalog.rs");
+let code = &whole[..whole.rfind("#[cfg(test)]").expect("test module")];
+assert!(code.len() > 10_000, "slice is {} of {} bytes", code.len(), whole.len());
+```
+
+This is Hazard 2's lesson applied one level up: **assert the extraction before
+asserting about it.** A guard measuring the wrong region is the same defect whether
+the region is empty, truncated, or includes the guard itself.
 
 ## Related
 
