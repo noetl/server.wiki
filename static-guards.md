@@ -48,6 +48,46 @@ cannot.
 | `the_runtime_proof_is_the_ramps_skipped_counter` | Treating `observed>0` as success. The pass condition is `observed>0 AND skipped incrementing`; `observed>0, skipped=0` is inert, which is a **failure**. |
 | `splitting_on_cfg_test_hides_code_that_whole_file_scanning_sees` | Reintroducing the truncation idiom in this file. See below. |
 
+### `services/catalog.rs` — tool-kind validation
+
+| guard | prevents |
+| :-- | :-- |
+| `a_list_form_tool_is_validated_and_not_silently_skipped` | `validate_tool_kinds` validating an **empty set**. `tool:` is written as a sequence as well as a mapping, and the walker read only the mapping — so for the sequence form it collected nothing, the guard ran, returned successfully, and checked nothing. |
+| `a_playbook_mixing_both_tool_shapes_has_every_kind_collected` | A walker that handles one shape, or only the first item of a list. Asserts a **count**, which a rejection-only test cannot. |
+
+#### The shape that was invisible
+
+`serde_yaml::Value::get("kind")` on a `Sequence` returns `None`, and the recursion
+cannot recover it: each sequence item is a `{name, kind, …}` mapping with **no `tool`
+key of its own**, so the push never fired.
+
+Measured against the `noetl/e2e` fixture corpus — 166 files carrying a `tool:` key,
+which is the denominator:
+
+| | files affected | kinds missed |
+| :-- | --: | --: |
+| before | **59 of 166** | **219 of 1,178** |
+| after | 0 | **0 genuine** |
+
+Shape distribution in that corpus: **20** sequence-only, **109** mapping-only, and
+**37 using both forms in one file** — so the mixed case is ordinary, not contrived.
+
+Hand-verified on `fixtures/playbooks/vars_test/test_vars_block.yaml`: five list-form
+blocks each carrying `kind: python`, from which the old walker extracted **zero**.
+
+⚠ The probe's raw "after" figure is **3**, not 0. All three are ground-truth
+over-counting — a `kind: Playbook` inside an HTTP **prompt string** and two inside
+**Python code strings**. They are text in string literals, not tool kinds. Recorded so
+nobody later chases 3 as a residual gap.
+
+**Consequence before the fix:** a typo'd or unknown tool kind in list form
+**registered successfully** and failed only when the step ran — the precise failure
+noetl/ai-meta#256 exists to prevent, for the shape it did not cover.
+
+The sequence arm labels each finding with the tool item's own `name` where present.
+Without it, a step with several tools reports every kind against the step name and the
+error does not say which tool was wrong.
+
 ### `db/queries/catalog.rs` — the catalog listing shape
 
 | guard | prevents |
