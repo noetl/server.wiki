@@ -9,6 +9,7 @@
 - [API surface](api-surface)
 - [Runtime shape (compiled + plug-in ring)](runtime-shape)
 - [Runtime registry (D8)](runtime-registry)
+- [Event-log retention + archival](event-log-retention-archival)
 - [Catalog refuses secret material](catalog-secret-material) — topology, discovery, leases
 - [Cursor / claim loop mode](cursor-loop-mode)
 - [Static guards](static-guards)

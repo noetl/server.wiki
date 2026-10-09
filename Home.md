@@ -145,4 +145,5 @@ The migration cadence is driven by the broader [Appendix H roadmap](https://noet
 - [Static guards](static-guards) — what each source-scanning `#[test]` prevents, and the two scanning hazards (`split("#[cfg(test)]")` truncation, vacuous filters) that have produced false passes (noetl/ai-meta#361)
 
 - [Runtime registry (D8)](runtime-registry)
+- [Event-log retention + archival](event-log-retention-archival)
 - [Catalog refuses secret material](catalog-secret-material)
