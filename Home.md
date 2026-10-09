@@ -143,3 +143,6 @@ The migration cadence is driven by the broader [Appendix H roadmap](https://noet
 - [The execution-partitioned chain store on the read path](execution-chain-store) — how the advance decision is made off the chain store, the guards, and why a behind snapshot is staleness rather than conflict.
 - [Reconcile give-up](reconcile-give-up) — the cap that bounds re-driving, the guards that keep it live, and how to tell whether it is firing (noetl/ai-meta#315)
 - [Static guards](static-guards) — what each source-scanning `#[test]` prevents, and the two scanning hazards (`split("#[cfg(test)]")` truncation, vacuous filters) that have produced false passes (noetl/ai-meta#361)
+
+- [Runtime registry (D8)](runtime-registry)
+- [Catalog refuses secret material](catalog-secret-material)
