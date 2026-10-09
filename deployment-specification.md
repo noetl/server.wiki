@@ -123,6 +123,9 @@ Phase F (sharding) scales this horizontally — see
 | `NOETL_EHDB_ARCHIVE_ENDPOINT` | falls back to `NOETL_OBJECT_STORE_GCS_ENDPOINT` | real GCS or an emulator; auth resolves from the host. |
 | `NOETL_EHDB_ARCHIVE_INTERVAL_SECS` | 900 | pass cadence. `0` refused. |
 | `NOETL_EHDB_ARCHIVE_MAX_PER_PASS` | 200 | work bound per pass. `0` refused. |
+| `NOETL_EHDB_REPLICA_GCS_BUCKET` | unset | **A2 off-box replica.** Set ⇒ the engine opens N-way (`open_replicated`) with a GCS replica in a `Remote` failure domain, so **sealed** parts leave the node. ⚠ Unset = RF=1, which is prod today. ⚠⚠ This does **not** protect the unsealed tail (still RF=1) and replication is async, so recovery is a bounded-loss consistent prefix — not "no data loss". |
+| `NOETL_EHDB_REPLICA_GCS_PREFIX` | `""` | key prefix inside the replica bucket. Normalised to exactly one trailing `/`. |
+| `NOETL_EHDB_REPLICA_GCS_ENDPOINT` | falls back to `NOETL_OBJECT_STORE_GCS_ENDPOINT` | real GCS or an emulator, so a kind run needs one variable rather than three. |
 
 ⭐⭐ **Two independent flags, deliberately.** Archiving is additive; pruning destroys the
 only other copy. There must be a reachable state where the archive is provably complete and
