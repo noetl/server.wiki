@@ -126,6 +126,8 @@ Phase F (sharding) scales this horizontally — see
 | `NOETL_EHDB_REPLICA_GCS_BUCKET` | unset | **A2 off-box replica.** Set ⇒ the engine opens N-way (`open_replicated`) with a GCS replica in a `Remote` failure domain, so **sealed** parts leave the node. ⚠ Unset = RF=1, which is prod today. ⚠⚠ This does **not** protect the unsealed tail (still RF=1) and replication is async, so recovery is a bounded-loss consistent prefix — not "no data loss". |
 | `NOETL_EHDB_REPLICA_GCS_PREFIX` | `""` | key prefix inside the replica bucket. Normalised to exactly one trailing `/`. |
 | `NOETL_EHDB_REPLICA_GCS_ENDPOINT` | falls back to `NOETL_OBJECT_STORE_GCS_ENDPOINT` | real GCS or an emulator, so a kind run needs one variable rather than three. |
+| `NOETL_EHDB_SEAL_MAX_AGE_SECS` | unset | **B2 age-based seal trigger.** How old an un-sealed part may get before it is sealed and becomes eligible for off-box replication. Unset ⇒ off (prod today): parts seal only on record/byte limits. ⚠ `0` is **refused**, not clamped — it would seal on every tick and grow the manifest without bound. ⚠⚠ Needs the timer too; `the_trigger_has_both_halves` guards that they ship together. |
+| `NOETL_EHDB_SEAL_TICK_SECS` | 60 | how often the seal timer runs. The exposure gauges publish on this tick **regardless of whether the trigger is on**. |
 
 ⭐⭐ **Two independent flags, deliberately.** Archiving is additive; pruning destroys the
 only other copy. There must be a reachable state where the archive is provably complete and

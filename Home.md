@@ -146,4 +146,5 @@ The migration cadence is driven by the broader [Appendix H roadmap](https://noet
 
 - [Runtime registry (D8)](runtime-registry)
 - [Event-log retention + archival](event-log-retention-archival)
+- [Off-box replication + the unsealed tail](off-box-replication-and-sealing)
 - [Catalog refuses secret material](catalog-secret-material)
