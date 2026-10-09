@@ -112,6 +112,36 @@ pool is saturated.
 Phase F (sharding) scales this horizontally — see
 [sharding-design](sharding-design).
 
+## Retention / archival (noetl/ai-meta#459)
+
+| Variable | Default | Effect |
+| :-- | :-- | :-- |
+| `NOETL_EHDB_RETENTION_HOURS` | **48** | a completed execution older than this becomes archivable; 24 is supported. `0` is **refused**, not clamped. |
+| `NOETL_EHDB_ARCHIVE_ENABLED` | **false** | run the archive pass. Additive — writes to the object store, deletes nothing. |
+| `NOETL_EHDB_PRUNE_ENABLED` | **false** | allow parts to drop. **Deletes hot data.** Refused when archiving is off. |
+| `NOETL_EHDB_ARCHIVE_BUCKET` | unset | archive target. Unset ⇒ archiving off regardless of the flag, and the read routes answer **503 with a reason**. |
+| `NOETL_EHDB_ARCHIVE_ENDPOINT` | falls back to `NOETL_OBJECT_STORE_GCS_ENDPOINT` | real GCS or an emulator; auth resolves from the host. |
+| `NOETL_EHDB_ARCHIVE_INTERVAL_SECS` | 900 | pass cadence. `0` refused. |
+| `NOETL_EHDB_ARCHIVE_MAX_PER_PASS` | 200 | work bound per pass. `0` refused. |
+
+⭐⭐ **Two independent flags, deliberately.** Archiving is additive; pruning destroys the
+only other copy. There must be a reachable state where the archive is provably complete and
+*nothing has been deleted*, so roll out as **archive-only first**, check the output, then
+enable the prune.
+
+⚠ An unparseable flag value is an **error, not a silent false** — a typo in a data-deleting
+flag must not look like "off". (Note the contrast with the gateway's `NOETL_AUTH_SYNC`,
+which takes only exactly `"true"`/`"1"` and silently means false otherwise.)
+
+⚠ **One IAM grant is required** before archiving works on prod: the server's SA needs
+`roles/storage.objectAdmin` on the archive bucket. It has no binding there and no
+project-level roles, so archiving **fails closed** until granted — correct behaviour, but it
+blocks the rollout.
+
+Full design, the layout, the prune ordering and the pinned-floor hazard:
+[event-log-retention-archival](event-log-retention-archival).
+
+
 ## Health probes
 
 | Probe | Path | Initial delay | Period | Failure threshold | Effect |
