@@ -115,6 +115,60 @@ both halves must ship together:
 So `tests/age_seal_wiring.rs::the_trigger_has_both_halves` asserts four things in one build:
 the config call, the sealer call, the task, and **the spawn in `main.rs`**.
 
+### ✅ Verified on prod, 2026-10-09 — the trigger fires and the whole chain completes
+
+Not "configured and quiet". `NOETL_EHDB_SEAL_MAX_AGE_SECS=900` on server v3.140.1:
+
+```
+21:17:21  age_sealed=0  unsealed_age=95   unrep_recs=174  parts=321
+21:20:22  age_sealed=0  unsealed_age=275  unrep_recs=174  parts=321
+21:23:22  age_sealed=0  unsealed_age=455  unrep_recs=174  parts=321
+21:26:23  age_sealed=0  unsealed_age=635  unrep_recs=174  parts=321
+21:29:23  age_sealed=0  unsealed_age=815  unrep_recs=174  parts=321
+21:32:24  age_sealed=1  unsealed_age=59   unrep_recs=0    parts=322   <- FIRED
+```
+
+```
+2026-10-09T21:30:42Z INFO noetl_server::ehdb_embedded:
+  age trigger sealed aged parts; they are now eligible for off-box replication  sealed=1
+```
+
+⭐ **The timing is the proof of mechanism, not the counter.** First append was ~21:15:48; the seal landed at 21:30:42 — **894 s against a configured 900 s**, inside one 60 s tick. A record- or byte-limit seal would not land on that boundary, so this is unambiguously the age trigger.
+
+Each signal rules out a *different* false green, which is why all six are worth reading:
+
+| signal | before → after | rules out |
+| :-- | :-- | :-- |
+| `age_sealed_total` | 0 → 1 | the inert trigger |
+| `oldest_unsealed_age_seconds` | 815 → 59 | a counter that increments without sealing |
+| `unreplicated_records` | 174 → 0 | a seal that does not close the durability window |
+| `manifest_parts` | 321 → 322 | a sealed part that never enters the manifest (an orphan) |
+| `.eslog` files | 654 → 656 | the part existing only in memory (+2 = both copies) |
+| `.active` files | 10 → 9 | the active file not actually being promoted |
+
+Traced on disk, the same part in both copies:
+
+```
+local/…/shard-0-seq-00367057411841728512-00367057697004068864.eslog   682,772 B  21:16
+substrate/…/shard-0-seq-00367057411841728512-00367057697004068864.eslog 682,772 B  21:30
+```
+
+682,772 B is exactly what `part-000000.active` had reached, and the substrate copy is stamped at the seal.
+
+**Why this mattered here:** the newest sealed part before the trigger fired was from **19:10** — the active part had been accumulating for over two hours. B2 bounded that to 15 minutes, and `manifest_parts` moved **+1, not a flood**, so the counterweight held.
+
+⚠ Note the identity `oldest_unsealed_age_seconds == unreplicated_oldest_age_seconds` throughout the climb. That is **correct** at RF=1-local — the durability window closes as fast as a local file write, so it equals the unsealed age. Once a GCS replica is configured the two **must diverge**; if they do not, the remote upload is not being tracked and the window gauge is lying.
+
+### ⚠⚠ Orphaned `.active` files leak — [ehdb#396](https://github.com/noetl/ehdb/issues/396)
+
+Measured on the same volume: **10 `.active` files, 11.2 MiB**, oldest from **Sep 24**. Nine are orphans — records appended, acknowledged, written to the local active file, then never sealed and never entered the manifest because the process restarted first.
+
+`reclaim_orphans` → `collect_eslog_files` filters on `extension == "eslog"`, and nothing anywhere deletes a `.active` file, so they accumulate **one per restart, forever**. Not referenced by the manifest, so no read path reaches them either.
+
+This is direct measured evidence of the tail-loss shape: B2 **reduces** it (a shorter window means less in flight at restart) and B3 would **close** it. ⚠ It also inflates any `du`-based measurement of the store, which matters when a disk-reclaim number is being taken.
+
+Checked and *not* broken, so the finding is not overstated: the **live** active part is recovered rather than clobbered (`recover_active()` replays intact frames and appends, truncating only a torn tail), and the manifest tolerates out-of-order parts (`prune()` sorts by `min_sequence`).
+
 ### The gauges publish unconditionally
 
 ⚠ Including when the trigger is **off**. The unsealed tail is an RF=1 exposure whether or not
