@@ -113,6 +113,90 @@ branch is not a pin, it leaves the series absent on exactly the configuration wh
 someone would be reading (the server#315 mistake). Both floor gauges are **reset** when the
 block clears, because a stale id names an execution that is no longer blocking anything.
 
+## The floor, and how it reaches `apply_retention`
+
+The prune path is `prune_pass` (`src/services/event_archive.rs`), deliberately separate from
+`archive_pass`: archival behaves identically whether pruning is on, and the floor refuses by
+itself. It is the only code in the server that deletes from the event log.
+
+```
+prune_pass(cfg, &CandidateSet, now, verified_archived, footprint_fn, prune_fn)
+   └─ floor_relevant_ids  ->  compute_prune_floor  ->  ehdb_embedded::prune_below
+                                                          └─ L0Engine::apply_retention
+```
+
+**The footprint comes from the manifest, not from reading records.** The obvious
+implementation reads each constraining execution's records and takes min/max
+`global_sequence`; at prod scale that is tens of MB read **under the append lock, every
+pass**, on the one process hosting both buses. `PartMeta` already carries the part's sequence
+range and a bloom over its execution ids, so `hot_footprint` tests the bloom instead and
+holds the lock only long enough to clone the manifest.
+
+⚠ **The bloom's error direction is what makes this sound.** A false positive attributes a
+part to an execution not in it, which lowers that execution's `min_sequence`, lowers the
+floor, and prunes **less**. There is no false negative. A part with no bloom at all is
+treated as possibly holding everything, for the same reason. Records in the unsealed tail are
+not in the manifest, which is also fine: the retention plan only drops parts the manifest
+lists.
+
+### Three refusals, each guarding a different way to delete live data
+
+| refusal | what it prevents |
+| :-- | :-- |
+| `AwaitingBacklog` | any archivable execution not yet verified-archived — a part may hold it |
+| `CandidateSet.complete == false` | a floor computed from a **partial population**. `collect_candidates` caps at 200 pages x 100 and used to return `Ok` on a truncated list; an execution the listing never returned is invisible to the floor, so its records can lie below it |
+| absent footprint (`None`) | the engine not being open. Absence of evidence is not evidence of absence — it must never read as "nothing constrains" |
+
+`MAX_FOOTPRINT_IDS` (20,000) refuses rather than truncating, because a truncated footprint
+places the floor **above** live data. There is no safe partial footprint.
+
+### ⚠⚠ The all-archived case is not `NoFootprint`
+
+An **empty** footprint and a footprint whose **every member is archived** are opposites, and
+conflating them cost the whole feature its purpose:
+
+- empty ⇒ we measured nothing ⇒ refuse;
+- non-empty, all archived ⇒ we measured, and all of it is safe ⇒ the floor advances past the
+  highest sequence those executions occupy.
+
+The first implementation returned `NoFootprint` for both. That is exactly the steady state an
+idle log reaches once the backlog drains, so **the entire prune path would have reclaimed zero
+while every call returned `Ok`**. It is also why `HotExecution::max_sequence` exists — added
+for this case, then never read.
+
+The floor must clear the highest sequence, not the highest *first* sequence; the latter is far
+below the log tip and reclaims nothing. Both errors return `Ok`, which is why the tests assert
+on **surviving records and reclaimed bytes**, never on a return code.
+
+Guards: `tests/prune_wiring.rs` (8 tests, 5/5 mutation-caught) and `tests/prune_floor.rs`.
+The prune callback in the former models a real part layout and the engine's actual
+droppability rule (`part.max_sequence < keep_from_sequence`).
+
+## ⚠⚠ Instrumenting the object-store put
+
+Two mistakes were made here and both are worth not repeating.
+
+**Time the primitive, not a caller.** The put histogram was added to `ObjectBackend::put`, the
+wrapper. The archive tier's `ArchiveStore` impl calls `GcsBackend::put` **directly**, so ~300
+real objects reached prod GCS while the metric read its seed. The timing now lives inside
+`GcsBackend::put`, which makes the bypass unexpressible — there is nowhere else to put the
+bytes. The Postgres arm keeps its timing in the wrapper (it has no primitive here), so the
+wrapper's GCS arm must stay a bare delegation or every GCS put is counted twice.
+`tests/object_put_instrumented.rs` guards all three facts.
+
+**Never pin a histogram by observing.** The pin used `observe(0.0)` per label.
+`inc_by(0)` on a counter is harmless; `observe(0.0)` on a histogram **records a measurement
+that was never taken** — `_count` starts at 1 so "has it fired?" is unanswerable, and the
+distribution is biased toward zero, worst when n is small. In the first prod reading the only
+sample below 50 ms was that seed. Absent-vs-zero is now carried by
+`noetl_object_store_put_total{backend,outcome}`, a counter, which can be pinned truthfully;
+the histogram is left to be pruned until it fires, with `noetl_server_build_info`
+discriminating "this version has no such metric".
+
+Measured in prod, n=300, same-region: **p50 77 ms, p90 98 ms, p95 139 ms, p99 234 ms**.
+Roughly 19x a ~4 ms local fsync — the figure that settles whether a remote put can sit on the
+append path. It cannot.
+
 ## Reading archived history
 
 ```
@@ -148,7 +232,17 @@ Every listing carries its denominator: `keys_seen`, `unrecognised`, `truncated`,
 2. Deploy.
 3. `NOETL_EHDB_ARCHIVE_BUCKET` + `NOETL_EHDB_ARCHIVE_ENABLED=true` — **archive-only**,
    deletes nothing. Leave it until the output is checked.
-4. Only then `NOETL_EHDB_PRUNE_ENABLED=true`, and measure `du` before and after.
+4. **Wait for the backlog to drain.** ⚠⚠ Flipping `NOETL_EHDB_PRUNE_ENABLED=true` before
+   that reclaims **nothing**, correctly: the floor returns `AwaitingBacklog` while any
+   archivable execution is unverified. Watch `noetl_ehdb_archive_total{outcome="archived"}`
+   climb toward `noetl_ehdb_archive_scan_archivable` — the pass is bounded by
+   `MAX_PER_PASS` per `INTERVAL_SECS`, so a 6,200-execution backlog at 100/300 s takes
+   about five hours. An operator who flips the flag early and reads zero bytes will
+   reasonably conclude the feature is broken.
+5. Only then `NOETL_EHDB_PRUNE_ENABLED=true`, and measure the volume before and after.
+   `noetl_ehdb_retention_floor_sequence` becoming non-zero is the signal the floor
+   advanced; reclaimed bytes are reported per pass in the
+   `retention pruned parts below the proven floor` log line.
 
 ## Testing it locally
 
