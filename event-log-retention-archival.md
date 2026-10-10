@@ -90,6 +90,71 @@ The prune gate (`archive_state`) requires **all three**: a verified data object,
 record count, **and** the date reference. An execution archived but unindexed is data that
 exists and cannot be found, so it blocks the prune.
 
+## ⚠⚠⚠ The blocker that froze the drain AND made prune impossible
+
+Found on prod 2026-10-09, from a **log line**, after every published gauge had read healthy
+for hours:
+
+```
+archive pass complete  examined=6511 archivable=6259
+                       archived=0  already=3680  out_of_coverage=100  failed=0
+```
+
+`out_of_coverage=100` is exactly `max_per_pass`. The budget is decremented **before** the
+empty-records check:
+
+```rust
+budget -= 1;
+let Some(records) = read_records(*id) else { ... };
+if records.is_empty() { rep.out_of_coverage += 1; continue; }   // budget already spent
+```
+
+…and the answer was not retained. So every pass spent its entire budget **re-deciding the
+same unarchivable executions**, `archived` sat at 0, and everything further down the list was
+never reached. It is [server#514](https://github.com/noetl/server/pull/514)'s shape by a
+different route: **work repeated because its result was not retained.**
+
+⚠⚠ And it was worse than a stall. An out-of-coverage execution is `archivable` by age and
+never becomes `verified_archived`, so `compute_prune_floor` counted it as backlog and returned
+`AwaitingBacklog` **permanently**. **Prune could never have run, on any timescale.**
+
+Fixed in [server#522](https://github.com/noetl/server/pull/522):
+
+1. **`known_out_of_coverage` persists across passes**, so a remembered id is skipped for
+   free. Monotonic by construction — the engine only holds records appended since it opened,
+   so an execution with none now will never acquire any.
+2. **The floor's satisfied set is archived ∪ out-of-coverage.** Safe, and this is the
+   load-bearing half: the floor exists to stop a part being dropped while it still holds an
+   unarchived execution's records, and *an execution the engine has no records for is in no
+   part*. Nothing to copy, nothing to protect.
+3. **`out_of_coverage` is now a pinned metric outcome** (10 → 11). It had been a `PassReport`
+   field reported only in a log line — which is exactly why the block was invisible on
+   `/metrics`. **A count that can halt the system does not belong only in prose.**
+
+### ⚠⚠ The denominator is not `archivable`
+
+The honest completion criterion is:
+
+```
+already_archived + out_of_coverage  >=  archivable
+```
+
+Measured on prod: `already=3686 + out_of_coverage=2578 = 6264 = archivable`. **41% of
+"archivable" executions had no records in this store at all** — they predate the volume, so
+there is nothing to copy. Reporting progress as "X of 6,264" overstates the remaining work,
+and waiting for `archived` to reach `archivable` waits forever.
+
+Nothing is lost by it: those executions' events live in Postgres `noetl.event`, which is
+append-only and never purged. They simply do not need archiving from a store that never held
+them.
+
+### ⚠ Restarts reset the memory
+
+Both `known_archived` and `known_out_of_coverage` are in-memory. A pod restart forces
+re-establishment: one pass of `archive_state` GETs for the archived set (free of budget, but
+~77 ms each, so minutes), then `max_per_pass` out-of-coverage per pass until re-enumerated.
+Batch configuration changes rather than making several small ones.
+
 ## ⚠⚠ The hazard to watch: the pinned floor
 
 **One stuck non-terminal execution blocks all reclamation while every other counter reads
@@ -234,11 +299,12 @@ Every listing carries its denominator: `keys_seen`, `unrecognised`, `truncated`,
    deletes nothing. Leave it until the output is checked.
 4. **Wait for the backlog to drain.** ⚠⚠ Flipping `NOETL_EHDB_PRUNE_ENABLED=true` before
    that reclaims **nothing**, correctly: the floor returns `AwaitingBacklog` while any
-   archivable execution is unverified. Watch `noetl_ehdb_archive_total{outcome="archived"}`
-   climb toward `noetl_ehdb_archive_scan_archivable` — the pass is bounded by
-   `MAX_PER_PASS` per `INTERVAL_SECS`, so a 6,200-execution backlog at 100/300 s takes
-   about five hours. An operator who flips the flag early and reads zero bytes will
-   reasonably conclude the feature is broken.
+   archivable execution is neither verified-archived nor out-of-coverage.
+   ⚠⚠⚠ **Do NOT wait for `archived` to reach `archivable` — that never happens.** The
+   criterion is `already_archived + out_of_coverage >= archivable`; on prod 41% of the
+   archivable set was out of coverage. Watch **both** outcomes, and note the pass is bounded
+   by `MAX_PER_PASS` per `INTERVAL_SECS`. An operator who flips the flag early and reads zero
+   bytes will reasonably conclude the feature is broken.
 5. Only then `NOETL_EHDB_PRUNE_ENABLED=true`, and measure the volume before and after.
    `noetl_ehdb_retention_floor_sequence` becoming non-zero is the signal the floor
    advanced; reclaimed bytes are reported per pass in the
