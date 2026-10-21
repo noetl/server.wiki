@@ -705,7 +705,8 @@ the measured deficit is an owner scope decision, not a background task.
 ### Authentication (`/api/auth/*` fast-path + JWT verification)
 
 The synchronous auth handlers (`POST /api/auth/session/validate`,
-`/api/auth/login`, `/api/auth/check-playbook-access`) run the auth
+`/api/auth/login`, `/api/auth/check-playbook-access`, and for gateway auth
+providers `/api/auth/provider-session` and `/api/auth/logout`) run the auth
 playbooks' logic **in-process** against the `pg_auth` credential's auth
 Postgres.  They are inert unless the gateway opts in — the gateway,
 not the server, reads `NOETL_AUTH_SYNC` / `NOETL_AUTHZ_SYNC` and only
@@ -719,6 +720,7 @@ then calls these routes.  The server-side gate below is
 | `NOETL_AUTH0_AUDIENCE` | — (not enforced) | no | Comma-separated allowed token audiences.  **Unset ⇒ the `aud` claim is NOT enforced** (signature + `iss` + `exp` + `nbf` still are).  The Muno SPA requests an Auth0 ID token with **no** `audience` param, so the token's `aud` is the SPA **client_id** (a deployment secret, deliberately not hard-coded here).  Set this to that client_id — confirmed from `shadow`-mode logs — to also pin the audience.  Only consulted under `shadow`/`enforce`. |
 | `NOETL_AUTH_JWT_LEEWAY_SECS` | `60` | no | Clock-skew leeway (seconds) applied to `exp` / `nbf` during signature verification. |
 | `NOETL_AUTH_JWKS_TTL_SECS` | `600` | no | JWKS cache TTL (seconds).  A token whose `kid` is not in the cached JWKS forces an immediate refresh regardless of TTL, so Auth0 key rotation is transparent.  Cache events are metered via `noetl_auth_jwks_total{event="cache_hit"\|"cache_miss"\|"unknown_kid_refresh"}`. |
+| `NOETL_AUTH_MINT_KEY` | — (route off) | no | **Gateway auth providers** (spec `2026-10-21-gateway-auth-providers`). Key (≥ 32 bytes) the gateway sends as `X-NoETL-Auth-Mint` to `POST /api/auth/provider-session`, which turns an identity a provider playbook verified into a user (`auth0_id = ap:<provider>|<subject>`) and a session. Unset or short = the route answers 404. Give it to the gateway and the server only, never to workers (they run tenant playbooks; `NOETL_INTERNAL_API_TOKEN` is not accepted here). An email already used by another identity is refused (`email_in_use`), never merged. `POST /api/auth/logout` (by session token, no key) deactivates a session. |
 
 Observability: `noetl_auth_jwt_verify_total{mode,outcome}` (outcome ∈
 `success` / `bad_signature` / `bad_claims` / `unknown_kid` /
