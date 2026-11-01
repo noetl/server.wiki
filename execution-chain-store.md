@@ -85,6 +85,17 @@ StaleLog { stored_len, log_len }
 `ehdb-l0` reports `StaleLog` as **unresolved** rather than deciding, because the
 crate cannot re-read. That split is the point.
 
+## ⚠ Chain reads list one execution's keys, off the async runtime
+
+`LocalFsSubstrate::list_prefix` (ehdb v0.13.4) walks the whole root and filters. The reconcile poller reads the chain through `LogSourcedChainSource::chain_for` every tick, and each read lists twice, so with 557,185 files in `/data/ehdb-chain` every active execution froze the server for about 6 s every 14 s.
+
+Since v3.146.1 ([server#548](https://github.com/noetl/server/pull/548), [ai-meta#503](https://github.com/noetl/ai-meta/issues/503)), `src/handlers/chain_populate.rs` has two guards. Do not remove either:
+
+- `PrefixScopedSubstrate` wraps `LocalFsSubstrate` so `list_prefix` starts at the prefix's directory. It returns the same keys at a cost of about 90 µs rather than 3.3-3.5 s. Keep it until ehdb's own `list_prefix` is scoped.
+- The locked `attempt` closure runs in `tokio::task::spawn_blocking`, because the populate and the guarded read hold one `std::sync::Mutex` and do synchronous disk work.
+
+To check it on a running server, probe `/health` while executions run: any freeze above 1 s means the stall has returned. `/api/health` calls the database and is the wrong probe.
+
 ## ⚠ Populate and the guarded read are ONE lock hold
 
 Releasing the lock between them let a concurrent reader advance the store, so the
