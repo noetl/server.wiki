@@ -142,3 +142,19 @@ rolling back to it restores the false-divergence classification.
 - [noetl/ai-meta#357](https://github.com/noetl/ai-meta/issues/357) — the repoint umbrella.
 - [noetl/ai-meta#358](https://github.com/noetl/ai-meta/issues/358) — two writers on one partition.
 - [noetl/ai-meta#360](https://github.com/noetl/ai-meta/issues/360) — the false divergence and this fix.
+
+## WAL snapshot rebuild no longer folds events twice (v3.146.3)
+
+`fold_after_snapshot` in `src/handlers/events.rs` handles a snapshot with `version == 0`, which is what `orch_snapshot::load_latest` returns on `NOETL_EHDB_PROJECTION_READ_SOURCE=wal`. It rebuilds from the loaded events with `WorkflowState::from_events` instead of applying them on top of a state already folded from them. A snapshot with `version > 0` still folds forward.
+
+**The guard's purpose:** the `iterations_dispatched` dedup set is `#[serde(skip)]`, so it arrives empty on a deserialised snapshot. Double application then gives `dispatched = 2N` against `completed = N`, and the sequential gate never issues the next iteration. It only fires on a cold `orch_cache` slot, such as after a server restart mid-loop. Do not remove it because a normal loop run looks fine without it: on kind, a normal loop passed on the unfixed image, and only a restart mid-loop stalled.
+
+Not closed: the 30 s straggler margin on the watermarked path can still re-apply a `command.issued`.
+
+See [noetl/ai-meta#335](https://github.com/noetl/ai-meta/issues/335), [server#545](https://github.com/noetl/server/pull/545).
+
+## Other surfaces in v3.147.0
+
+- `GcsSubstrate::object_size` and `exists` read object metadata and no longer download the object ([server#544](https://github.com/noetl/server/pull/544)).
+- `noetl_ehdb_prune_bytes_reclaimed_total` is now fed, and the prune verdict logs at INFO on a transition ([server#524](https://github.com/noetl/server/pull/524)).
+- Release builds stamp the version without re-resolving the lockfile and build with `--locked` ([server#542](https://github.com/noetl/server/pull/542), [#543](https://github.com/noetl/server/pull/543)).
