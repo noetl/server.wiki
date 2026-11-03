@@ -283,7 +283,7 @@ append path. It cannot.
 
 **A late event moves `completed_at`** (it is derived from the latest event). So after a restart a re-touched execution is not archivable again for one retention window — it constrains the floor meanwhile, which is safe — and when it ages back in, the read-back finds the OLD manifest and marks it satisfied. Only P3 catches that gap. Kind: both the in-process path (confirmed within 58 s) and the restart path (confirmed when it aged back in, re-archived 30 s later) were exercised.
 
-⚠ **Every restart re-verifies the archived backlog** (`known_archived` is in memory): on prod 2026-11-03 the first pass after a roll took ~40 minutes at ~4 verifications/s over ~10k candidates, and detection and pruning wait for it. RFC open question 5.
+⚠ **Every restart re-verifies the archived backlog** (`known_archived` is in memory): on prod 2026-11-03 the first pass after a roll took ~35 minutes at ~4 verifications/s over ~7.2k archived executions, then ~4 more passes re-found ~2.5k out-of-coverage executions at 500/pass; the prune logged `refusing to advance: 2079 → … → 80 not yet verified-archived` throughout. **Fix: `NOETL_EHDB_ARCHIVE_KNOWN_PERSIST`** (server#552, v3.151.0) persists the archived and out-of-coverage sets to `archive-known.json`; `shadow` measures the snapshot against the re-verification after a restart, `on` trusts it. ⚠ A `shadow` process rewrites the snapshot from its OWN re-verified state, so right after a restart the file shrinks to what has been re-confirmed — conservative by design.
 
 ## Reading archived history
 
