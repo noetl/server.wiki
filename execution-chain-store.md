@@ -135,6 +135,33 @@ state that `populate_from_log` rebuilds from `noetl.event`.
 ⚠ Prefer this over rolling the image: **v3.117.1 predates the #360 fix**, so
 rolling back to it restores the false-divergence classification.
 
+## Retention: deleting partitions nothing will read (noetl/ai-meta#506)
+
+⚠ **Correction to the status banner above (2026-11-03):** prod runs `NOETL_CHAIN_ADVANCE=true`, `NOETL_CHAIN_POPULATE=true` and `NOETL_CHAIN_SOURCE=chain` on server v3.147.0, so the store **is** on the read path. Read the live StatefulSet env, not this page, before acting.
+
+Until this sweeper nothing ever removed a partition. A partition is 2 files per event (`ev/`, `seq/`) plus `head`, `wm`, `cov` and three directories. On prod, `2·events + 6` predicted 599,080 inodes against 600,647 used on `/data`, which was 92% full by inode count and 33% by bytes.
+
+**Why deleting is safe.** The store is a cache of `noetl.event`:
+
+- the only writer is `LogSourcedChainSource::chain_for`, which reads the log, runs `populate_from_log` and answers from the store under one lock hold. On an empty partition that appends the whole log;
+- the only caller is the reconcile poller over `orch_cache.active_executions()`, and a terminal event evicts the execution;
+- state replay walks Postgres (`fetch_chain_node`), not this store.
+
+On kind (v3.147.0, prod's chain flags), deleting an **active** run's partition mid-run rebuilt it on the next tick and the run ended identical to an untouched control. Deleting a **finished** one freed exactly `2·events + 6` inodes, and it was never recreated. The unit test `a_swept_partition_reads_as_unknown_and_rebuilds_identically_from_the_log` asserts the same property against the real `ehdb-l0` store.
+
+**What the sweeper keeps:** anything in the active cache; anything whose `wm` is newer than `NOETL_CHAIN_RETENTION_HOURS`; anything without `cov` (divergence evidence); anything not named by a numeric id.
+
+**Guards, and what each prevents:**
+
+| Guard | Prevents |
+|---|---|
+| Re-check under the chain-store lock | deleting a partition a populate is writing at that moment |
+| No lock, no delete (`failed`) | a delete outside the lock when the populator is closed |
+| `cov` required | destroying the evidence `populate_from_log` keeps on divergence |
+| Per-pass cap → `deferred` | a first sweep over a large backlog holding the lock thousands of times in one go |
+
+**Metrics.** `noetl_chain_retention_total{outcome}` covers `deleted`, `skipped_active`, `skipped_young`, `skipped_no_cov`, `skipped_no_wm`, `deferred` and `failed`. All are pinned at 0 even when the sweeper is off. `noetl_chain_retention_hours` reads 0 when it is off. `noetl_chain_retention_swept_at_seconds` reads 0 when it has never swept. Inode headroom is alerted from `kubelet_volume_stats_inodes*` (noetl/ops#359).
+
 ## Related
 
 - [deployment-specification](deployment-specification) — the env vars, defaults and arming state.
