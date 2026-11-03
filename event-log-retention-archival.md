@@ -262,6 +262,29 @@ Measured in prod, n=300, same-region: **p50 77 ms, p90 98 ms, p95 139 ms, p99 23
 Roughly 19x a ~4 ms local fsync — the figure that settles whether a remote put can sit on the
 append path. It cannot.
 
+## ⚠⚠ An archived execution touched again (P3, `NOETL_EHDB_ARCHIVE_RETOUCH`)
+
+[noetl/ai-meta#506](https://github.com/noetl/ai-meta/issues/506) §7.2, server#551 (v3.150.0). Default `off`.
+
+**The hole.** Once in `known_archived` an execution was never looked at again. A late event — a [#504](https://github.com/noetl/ai-meta/issues/504) straggler, a callback after terminal — lands in `noetl.event` (safe) and in a newer engine part, while the execution still counts as satisfied for the floor. Once the floor passes that part, the record is dropped from the hot store, the archive never had it, and nothing says so.
+
+**What the pass does now**
+
+1. Remembers each archived execution's `(min_sequence, max_sequence)` from its manifest (`ArchiveState::SafeToPrune` carries it).
+2. `detect_retouched`: suspects are executions that a part **ending** above the archived max may hold (`ehdb_embedded::retouch_suspects`, `retouch_part_value`). At most 32 exact reads per pass confirm, newest part first.
+3. `shadow` counts and logs. `on` takes a confirmed execution out of the satisfied set (it pins the floor again) and re-archives it in `archive_pass` — **only** if the hot read still starts at or below the archived min.
+
+**Guards, and the kind runs that produced them**
+
+- **"Ends above", not "starts above".** A version that required the part to START above the archived max missed a real late record: the engine sealed the execution's original records and the late one into one part starting below the archived max. That is the normal result for anything archived while still in the unsealed tail. `a_part_straddling_the_archived_max_is_a_suspect` holds it.
+- **Cleared suspects are remembered** (`RetouchState.cleared`, keyed by the newest part an exact read covered). Without it, 10 of 10 archived executions were suspects every pass and the 32 bounded reads went to the same ids forever. Sealed parts are immutable, so only a newly sealed part can make an execution a suspect again.
+- **No rewrite from an incomplete hot read.** If the execution's first records are already pruned, a rewrite would replace the cold copy with the late records alone. It stays pending (under the floor) and counts `re_touch_incomplete`. `an_incomplete_hot_read_never_rewrites_the_archive` holds it.
+- **Nothing is deleted.** The old data object stays; the manifest moves to the new one.
+
+**A late event moves `completed_at`** (it is derived from the latest event). So after a restart a re-touched execution is not archivable again for one retention window — it constrains the floor meanwhile, which is safe — and when it ages back in, the read-back finds the OLD manifest and marks it satisfied. Only P3 catches that gap. Kind: both the in-process path (confirmed within 58 s) and the restart path (confirmed when it aged back in, re-archived 30 s later) were exercised.
+
+⚠ **Every restart re-verifies the archived backlog** (`known_archived` is in memory): on prod 2026-11-03 the first pass after a roll took ~40 minutes at ~4 verifications/s over ~10k candidates, and detection and pruning wait for it. RFC open question 5.
+
 ## Reading archived history
 
 ```
