@@ -101,6 +101,36 @@ regression into a slow run.
 
 Details: [ehdb wiki — L0 crash & restart invariants](https://github.com/noetl/ehdb/wiki/L0-Crash-and-Restart-Invariants).
 
+### v3.151.2 (ehdb v0.14.12) — what is on prod (2026-11-04)
+
+⚠ **v3.151.1 (v0.14.10) was never rolled.** The pre-flight above found prod's
+`d1_event_log` with an **empty** live `part-000041.active` next to a non-empty
+`part-000071.active` from 2026-11-03, whose keys were below the sealed range. v0.14.10
+chose the live part by "newest last key", and an empty file has none, so it would have
+resumed `part-000071` and sealed a part overlapping a day of parts.
+[ehdb#437](https://github.com/noetl/ehdb/pull/437) (v0.14.12, server#554 → **v3.151.2**)
+makes a part that starts at or below the highest sealed key ineligible.
+
+On the prod roll (06:08Z), the open:
+- resumed the real live part (527 records recovered);
+- sealed the stale `part-000071` in place as `…0375870191017402368-…0375870208616701952.eslog`,
+  since it overlapped nothing, so its 24 records are now readable;
+- left the `d8_runtime` stale parts that do overlap where they were, as designed.
+
+`seal_failed`, `open_failed` and `append_failed` stayed at 0.
+
+⚠ The store already held **three overlapping sealed parts** from 2026-11-03 (v0.13.4).
+They are not from this roll, and their disposition is
+[ai-meta#520](https://github.com/noetl/ai-meta/issues/520). Before this store ever
+**serves**, check for overlap. A quick check: sort the `.eslog` names by min key and
+flag any `min <= previous max`.
+
+**Pre-flight recipe, read-only.** List `find /data -name '*.active'`, copy each
+non-empty file out with `kubectl exec … cat` and compare `sha256sum` on both sides,
+then run every frame through ehdb's `frame::iter_frames_from` and decode each record
+as the dataset's type. Include a flipped-byte negative control. A bad file stops the
+roll; never quarantine one by deleting it.
+
 ## Validation performed
 
 **Kind, flag on:** `opened=1`, `agreed=24`, `diverged=0`, `append_failed=0`, and a
