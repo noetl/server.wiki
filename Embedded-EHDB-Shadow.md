@@ -54,11 +54,52 @@ which reads exactly like a healthy one.
 
 ## Dependency: git **tag**, not rev
 
-`ehdb-l0` and `ehdb-feed` come from `tag = "v0.2.0"`, replacing rev pins that let
+`ehdb-core`, `ehdb-l0` and `ehdb-feed` come from one git **tag** (all three move
+together — see the comment block above the pins in `Cargo.toml`; the tag named here
+went stale once, so read the tag from `Cargo.toml`, not from this page). Tags replaced
+rev pins that let
 two consumers drift **70 commits apart** on the same engine. Tolerable while they
 talked over a wire protocol; a corruption vector once both open one on-disk
 layout. `ehdb-l0`'s `FORMAT_VERSION` gate is the belt to this braces and fires at
 exactly this open.
+
+## ehdb v0.14.10 — crash and restart hardening ([noetl/ehdb#426](https://github.com/noetl/ehdb/issues/426), 2026-11-04)
+
+The ehdb pin moved `v0.13.4 → v0.14.10` (ehdb #427–#435; tracked by
+[noetl/ai-meta#516](https://github.com/noetl/ai-meta/issues/516)). What changes for this
+server's embedded store, which opens an `L0Engine` and runs `apply_retention` on it:
+
+- **Retention no longer deletes acked data after a restart.** `apply_retention` ends
+  with `reclaim_orphans`, which used to delete every part the in-memory manifest did
+  not reference. After a restart that included any part sealed before the crash but
+  not yet uploaded. It now deletes only parts the manifest provably covers.
+- **Open recovers more, and says so.** The live active part is the one with the newest
+  record (it used to be `part-000000` regardless), sealed-but-unuploaded parts are
+  re-registered and re-uploaded, and an older incarnation's active part is recovered
+  when its key range overlaps nothing. Count: `ehdb_l0_recovered_active_records`.
+- ⚠ **Bit-rot in any `*.active` file now fails the open**, naming the file. Every
+  active part is read to decide which is live; before, only `part-000000.active` was.
+  A torn tail is not bit-rot. **Before rolling onto an existing volume, list its
+  `*.active` files** — a stranded file from an old crash is now read too.
+- **New series `ehdb_l0_seal_failed`**, pinned at 0: a seal that failed *after* the
+  triggering append was durable. The append is reported `Ok`; this is the only signal.
+  It is also a deployment discriminator — its presence at 0 proves the running binary
+  carries v0.14.10.
+- `LATEST` only moves forward, the open loads the newest readable manifest across
+  replicas, a failed append is rolled back, and the epoch-fence ledger is atomic,
+  fsynced and re-checked under the engine lock.
+
+`FORMAT_VERSION` is unchanged (1), so an existing store opens.
+
+**Kind validation (2026-11-04)**, embedded mode on a PVC with prod's EHDB flags minus
+GCS: the `core` regression set's green fixtures matched v3.147.0's (the non-green ones
+are kind credential/test-server gaps, identical on both); a server restart recovered
+202 active-part records with `seal_failed` 0. ⚠ `tests/storage_tiers_test` wedges a
+768 MiB kind worker on **either** image and stalls everything queued behind it — rule
+that out (restart the worker, rerun the affected fixtures alone) before reading a
+regression into a slow run.
+
+Details: [ehdb wiki — L0 crash & restart invariants](https://github.com/noetl/ehdb/wiki/L0-Crash-and-Restart-Invariants).
 
 ## Validation performed
 
