@@ -101,7 +101,26 @@ regression into a slow run.
 
 Details: [ehdb wiki — L0 crash & restart invariants](https://github.com/noetl/ehdb/wiki/L0-Crash-and-Restart-Invariants).
 
-### v3.151.2 (ehdb v0.14.12) — what is on prod (2026-11-04)
+### v3.151.3 (ehdb v0.15.0): on prod since 2026-11-06 04:28Z
+
+[server#555](https://github.com/noetl/server/pull/555) moves the three ehdb pins to
+v0.15.0 ([ehdb#438](https://github.com/noetl/ehdb/pull/438)), Release A of the bloom fix
+for [ai-meta#517](https://github.com/noetl/ai-meta/issues/517).
+- **Reads:** a `Bloom` may now carry `scheme` and `b64`, and the type no longer has
+  `deny_unknown_fields`.
+- **Writes:** unchanged. With `EHDB_BLOOM_SCHEME` unset, this server writes legacy
+  filters byte for byte.
+
+Since the roll, `d1_event_log` has sealed 12 parts (manifest v4164) and none carries
+`scheme`. The image is AR `sha256:1a4ce455…`; the rollback is v3.151.2 `sha256:166a8536…`.
+
+⚠⚠ **Do not set `EHDB_BLOOM_SCHEME=2` here yet.** Release B waits for every reader to
+soak on ≥ v0.15.0 for 24 h and for [ehdb#439](https://github.com/noetl/ehdb/issues/439).
+Once any scheme-2 part exists, **no reader of this store may go below v0.15.0**: an
+older reader does not refuse a manifest it cannot decode, it silently falls back to an
+older version. The plan is in `playbooks/517-floor-exact/README.md`.
+
+### v3.151.2 (ehdb v0.14.12): the 2026-11-04 roll
 
 ⚠ **v3.151.1 (v0.14.10) was never rolled.** The pre-flight above found prod's
 `d1_event_log` with an **empty** live `part-000041.active` next to a non-empty
