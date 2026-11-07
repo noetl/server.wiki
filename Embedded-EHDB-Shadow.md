@@ -101,7 +101,35 @@ regression into a slow run.
 
 Details: [ehdb wiki — L0 crash & restart invariants](https://github.com/noetl/ehdb/wiki/L0-Crash-and-Restart-Invariants).
 
-### v3.151.3 (ehdb v0.15.0): on prod since 2026-11-06 04:28Z
+### v3.151.4 (ehdb v0.15.1) + `EHDB_BLOOM_SCHEME=2`: on prod since 2026-11-07
+
+[server#558](https://github.com/noetl/server/pull/558) moves the three ehdb pins to
+v0.15.1 ([ehdb#440](https://github.com/noetl/ehdb/pull/440), closes
+[ehdb#439](https://github.com/noetl/ehdb/issues/439)).
+- **What changed for this server:** a manifest copy that is well-formed JSON but does
+  not decode (an unknown bloom scheme, an unknown field) now **refuses the open**. It
+  used to fall back silently to an older snapshot and republish over it. Torn or
+  garbage bytes still take the fallback.
+- **This release also ships the embedded ehgraph** (#556/#557), inert unless
+  `NOETL_EHGRAPH_EMBEDDED=true`; prod does not set it.
+
+Roll timeline on 2026-11-07:
+1. **15:43Z:** rolled to AR `sha256:6cbf2fb2…`, rollback v3.151.3. The store reopened
+   (d1 v4396, d8 v570).
+2. **16:09Z:** `EHDB_BLOOM_SCHEME=2` armed (Release B of
+   [ai-meta#517](https://github.com/noetl/ai-meta/issues/517)).
+3. **16:25Z:** first scheme-2 part sealed in `d1_event_log` (`SEAL_MAX_AGE_SECS=900`).
+   `bloom_fp_check.py` over all 61 parts found no false negatives and 0 false
+   positives.
+
+- **Rollback:** remove `EHDB_BLOOM_SCHEME`. New parts go back to legacy, and scheme-2
+  parts keep reading.
+- ⚠⚠ **Never roll this server below v0.15.0 while any scheme-2 part exists.** v0.14.x
+  silently mis-opens such a manifest, and v0.15.1 is the pinned image.
+- Before the bump, every prod manifest was decoded with v0.15.1, so the stricter open
+  cannot refuse the existing store.
+
+### v3.151.3 (ehdb v0.15.0): on prod 2026-11-06 04:28Z to 2026-11-07 15:43Z
 
 [server#555](https://github.com/noetl/server/pull/555) moves the three ehdb pins to
 v0.15.0 ([ehdb#438](https://github.com/noetl/ehdb/pull/438)), Release A of the bloom fix
@@ -114,7 +142,7 @@ for [ai-meta#517](https://github.com/noetl/ai-meta/issues/517).
 Since the roll, `d1_event_log` has sealed 12 parts (manifest v4164) and none carries
 `scheme`. The image is AR `sha256:1a4ce455…`; the rollback is v3.151.2 `sha256:166a8536…`.
 
-⚠⚠ **Do not set `EHDB_BLOOM_SCHEME=2` here yet.** Release B waits for every reader to
+_(Superseded 2026-11-07: Release B is armed; see the v3.151.4 section above.)_ ⚠⚠ **Do not set `EHDB_BLOOM_SCHEME=2` here yet.** Release B waits for every reader to
 soak on ≥ v0.15.0 for 24 h and for [ehdb#439](https://github.com/noetl/ehdb/issues/439).
 Once any scheme-2 part exists, **no reader of this store may go below v0.15.0**: an
 older reader does not refuse a manifest it cannot decode, it silently falls back to an
