@@ -4,7 +4,7 @@ Tracks [noetl/ai-meta#548](https://github.com/noetl/ai-meta/issues/548). Design:
 [RFC `distributed-playbook-catalog.md`](https://github.com/noetl/ai-meta/blob/main/docs/rfc/distributed-playbook-catalog.md).
 Everything here is **off by default** behind `NOETL_CATALOG_CAS` and `NOETL_CATALOG_PINNING`.
 
-**Status (2026-11-10):** [noetl/server#572](https://github.com/noetl/server/pull/572) is open and not merged. It passes the kind e2e 18/18 ([noetl/ops#371](https://github.com/noetl/ops/pull/371)). The source links below resolve once it merges.
+**Status (2026-11-10):** all three phases are open and none is merged. Phase 1 is [server#572](https://github.com/noetl/server/pull/572), with kind 18/18 in [ops#371](https://github.com/noetl/ops/pull/371). Phase 2 is [server#573](https://github.com/noetl/server/pull/573), with kind 30/30 in [ops#372](https://github.com/noetl/ops/pull/372). Phase 3 is [server#574](https://github.com/noetl/server/pull/574), with kind 12/12 in [ops#373](https://github.com/noetl/ops/pull/373). The PRs are stacked. Source links resolve once they merge.
 
 ## What it changes
 
@@ -77,7 +77,7 @@ All of it is behind `NOETL_CATALOG_DISCOVERY`, which also needs `NOETL_CATALOG_C
   - the reference's own source: `noetl://<id>/…`, `minio+http(s)://`, `s3://`, `gs://`, `az://` (through the `object_store` crate) or `https://`;
   - live distributed peers whose bloom says *maybe*, freshest first, at most 8.
 
-  The reply counts `peers_considered / peers_maybe / peers_queried`. Every remote body is verified against its digest, then imported under `peer/<id>/<path>` (a fetched URI goes under `source/<path>`), so an import never shadows a local path. A provenance source row records where it came from.
+  The reply counts `peers_considered / peers_maybe / peers_queried`. Every remote body is verified against its digest, then imported under `peer/<id>/<path>` (a fetched URI goes under `peer/source/<path>`), so an import never shadows a local path. A provenance source row records where it came from.
 - **Execute.** A root whose path misses locally, or any source reference, is located and imported automatically. A **pinned child never is**: importing for it would give it a row its root never saw.
 - **URI fetch fails closed.** It needs `NOETL_CATALOG_URI_FETCH=true` and a `NOETL_CATALOG_URI_ALLOW` glob that matches. Object stores use only ambient platform identity: workload identity, or the `AWS_*` / `AZURE_*` env. Keychain-alias credentials for sources are TARGET. `db://` and `ehdb://` are refused by name as TARGET, and `file://` is never a server source.
 
