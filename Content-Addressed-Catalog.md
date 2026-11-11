@@ -96,7 +96,7 @@ and a call site asks with `path: ops/crawler/page_worker@latest`. With `NOETL_CA
 
 [`plugins/playbook-wasm`](https://github.com/noetl/server/tree/main/plugins/playbook-wasm), with `orchestrate-core::catalog::purity`:
 
-- `build.rs` refuses an impure playbook at build time. Only `noetl`'s `noop` steps are allowed, with templates; `rhai` is excluded because its engine registers HTTP, clock and random functions. It embeds the playbook's sorted-key JSON and its digest.
+- `build.rs` refuses an impure playbook at build time. Only `noop` steps are allowed, with templates; `rhai` is excluded because its engine registers HTTP, clock and random functions. It embeds the playbook's sorted-key JSON and its digest.
 - The module drives orchestrate-core to completion in one call. It has zero imports and no clock, so it is deterministic.
 - It exports `alloc`, `run` and `digest`, which is the worker plug-in ABI. Register it with `POST /api/internal/plugins/<path>?version=N`, run it as a `kind: wasm` step, and re-register the same version with new bytes to make the worker reload it by digest.
 - `ci/hot_reload.sh` builds two versions, shows that an impure one does not compile, and runs a fuel-limited wasmtime host test.
