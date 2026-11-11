@@ -60,3 +60,43 @@ A version archived **after** the root started stays visible to that tree; one ar
 - `orchestrate-core` `catalog::tests` (15): digest stability, every reference form, malformed and credentialed URIs refused, pin, archive, exact/digest precedence, the three hot-reload controls, globs.
 - `tests/catalog_cas_postgres.rs`: real Postgres. It covers dedup, a roll-back making a new version, one body per digest, sources, pinning across a mid-flight registration, grandchild inheritance, hot-reload refusal and permission, and archive. It runs only when `NOETL_TEST_DATABASE_URL` is set.
 - ops `ci/kind/e2e_catalog_pinning.sh`: the cluster path. A parent sleeps while a new child version is registered. With pinning off, the new child runs (the control); with it on, the old one does.
+
+## Cross-cluster discovery (Phase 2)
+
+All of it is behind `NOETL_CATALOG_DISCOVERY`, which also needs `NOETL_CATALOG_CAS`, `NOETL_INSTANCE_REGISTRY` and `NOETL_CATALOG_PEER_KEY_FILE`. Code: [`src/services/catalog_peer.rs`](https://github.com/noetl/server/blob/main/src/services/catalog_peer.rs).
+
+- **Identity is item 9's.** A server holds an ML-DSA-87 instance key, the same JSON file `noetl instance init` writes. In GKE it comes from GSM through the Secret Store CSI driver; in kind it's a k8s Secret.
+- **Advertise.** Every `NOETL_CATALOG_ADVERT_SECS` (default 60) the server registers with each control plane in `NOETL_CATALOG_PEERS` (`url[#audience],…`) as `runtime_kind: distributed`.
+  - The registration carries `endpoint`, which is `NOETL_CATALOG_SELF_URL` and defaults to `NOETL_PUBLIC_SERVER_URL`.
+  - Its label `noetl.audience` tells peers which audience to sign for.
+  - `Capabilities.catalog` holds the bloom: `{generation, entries, families, bloom}`, built over `p:<path>`, `v:<path>@<version>` and `d:<digest>` with `ehdb_l0::Bloom` in the **Mixed scheme**. The registry refuses a Legacy-scheme advert (the ai-meta#517 probe collapse), anything over 2^18 bits, and an advert with no endpoint.
+  - Credential rows and `peer/…` imports are never advertised.
+- **Answer.** `POST /api/catalog/peer/resolve` takes a signed envelope with purpose `catalog.resolve`. The instance gate admits it only for ids in `NOETL_INSTANCE_TRUSTED_IDS`. It answers `{instance_id, path, version, kind, digest, content}` and never returns a credential row or an import.
+- **Locate.** `POST /api/catalog/locate {ref}` requires the internal token. It tries, cheapest first:
+  - the local catalog;
+  - the reference's own source: `noetl://<id>/…`, `minio+http(s)://`, `s3://`, `gs://`, `az://` (through the `object_store` crate) or `https://`;
+  - live distributed peers whose bloom says *maybe*, freshest first, at most 8.
+
+  The reply counts `peers_considered / peers_maybe / peers_queried`. Every remote body is verified against its digest, then imported under `peer/<id>/<path>` (a fetched URI goes under `source/<path>`), so an import never shadows a local path. A provenance source row records where it came from.
+- **Execute.** A root whose path misses locally, or any source reference, is located and imported automatically. A **pinned child never is**: importing for it would give it a row its root never saw.
+- **URI fetch fails closed.** It needs `NOETL_CATALOG_URI_FETCH=true` and a `NOETL_CATALOG_URI_ALLOW` glob that matches. Object stores use only ambient platform identity: workload identity, or the `AWS_*` / `AZURE_*` env. Keychain-alias credentials for sources are TARGET. `db://` and `ehdb://` are refused by name as TARGET, and `file://` is never a server source.
+
+## Hot reload (Phase 3)
+
+There is no server code beyond Phase 1. A root opts in with:
+
+```yaml
+metadata:
+  catalog: { hot_reload: ["ops/crawler/*"] }
+```
+
+and a call site asks with `path: ops/crawler/page_worker@latest`. With `NOETL_CATALOG_HOT_RELOAD=true` each call resolves afresh, and every child pin records `reason=hot_reload` plus the digest it got. If any of the three is missing, the call is refused by name and never silently pinned. A reload happens only at a `kind: playbook` boundary; a running child is never swapped.
+
+## Compiled playbooks (Phase 3 prototype)
+
+[`plugins/playbook-wasm`](https://github.com/noetl/server/tree/main/plugins/playbook-wasm), with `orchestrate-core::catalog::purity`:
+
+- `build.rs` refuses an impure playbook at build time. Only `noetl`'s `noop` steps are allowed, with templates; `rhai` is excluded because its engine registers HTTP, clock and random functions. It embeds the playbook's sorted-key JSON and its digest.
+- The module drives orchestrate-core to completion in one call. It has zero imports and no clock, so it is deterministic.
+- It exports `alloc`, `run` and `digest`, which is the worker plug-in ABI. Register it with `POST /api/internal/plugins/<path>?version=N`, run it as a `kind: wasm` step, and re-register the same version with new bytes to make the worker reload it by digest.
+- `ci/hot_reload.sh` builds two versions, shows that an impure one does not compile, and runs a fuel-limited wasmtime host test.
