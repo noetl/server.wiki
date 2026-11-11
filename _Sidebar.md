@@ -12,6 +12,7 @@
 - [Event-log retention + archival](event-log-retention-archival)
 - [Off-box replication + the unsealed tail](off-box-replication-and-sealing)
 - [Catalog refuses secret material](catalog-secret-material) — topology, discovery, leases
+- [Content-addressed catalog + pinning](Content-Addressed-Catalog)
 - [Cursor / claim loop mode](cursor-loop-mode)
 - [Static guards](static-guards)
 
