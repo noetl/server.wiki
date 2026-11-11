@@ -4,6 +4,8 @@ Tracks [noetl/ai-meta#548](https://github.com/noetl/ai-meta/issues/548). Design:
 [RFC `distributed-playbook-catalog.md`](https://github.com/noetl/ai-meta/blob/main/docs/rfc/distributed-playbook-catalog.md).
 Everything here is **off by default** behind `NOETL_CATALOG_CAS` and `NOETL_CATALOG_PINNING`.
 
+**Status (2026-11-10):** [noetl/server#572](https://github.com/noetl/server/pull/572) is open and not merged. It passes the kind e2e 18/18 ([noetl/ops#371](https://github.com/noetl/ops/pull/371)). The source links below resolve once it merges.
+
 ## What it changes
 
 | Before | With the flags |
