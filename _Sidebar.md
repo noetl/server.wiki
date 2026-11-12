@@ -13,6 +13,7 @@
 - [Off-box replication + the unsealed tail](off-box-replication-and-sealing)
 - [Catalog refuses secret material](catalog-secret-material) — topology, discovery, leases
 - [Content-addressed catalog + pinning](Content-Addressed-Catalog)
+- [DSL artifacts + resource model](dsl-artifacts)
 - [Cursor / claim loop mode](cursor-loop-mode)
 - [Static guards](static-guards)
 

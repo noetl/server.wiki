@@ -149,3 +149,4 @@ The migration cadence is driven by the broader [Appendix H roadmap](https://noet
 - [Off-box replication + the unsealed tail](off-box-replication-and-sealing)
 - [Catalog refuses secret material](catalog-secret-material)
 - [Content-addressed catalog and execution pinning](Content-Addressed-Catalog) (noetl/ai-meta#548, flag-gated off)
+- [DSL artifacts and the resource model](dsl-artifacts) (schema, manifest, `resource-model.json`; drift-guarded; noetl/ai-meta#552)
