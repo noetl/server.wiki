@@ -15,7 +15,12 @@
 
 ## Current release
 
-**[v3.165.2](https://github.com/noetl/server/releases/tag/v3.165.2)** (published 2026-11-18, 2:38 PM PST). Image: `ghcr.io/noetl/server:3.165.2`. `main` as of 2026-11-29 is 9 commits ahead of that tag (#602–#605: tests, rustfmt, and CI). Those commits do not cut a new version.
+Latest GitHub release: **[v3.165.4](https://github.com/noetl/server/releases/tag/v3.165.4)** (published 2026-11-30, 9:51 AM PT). Image: `ghcr.io/noetl/server:3.165.4`. **Not deployed.** Prod is still **[v3.165.2](https://github.com/noetl/server/releases/tag/v3.165.2)** (published 2026-11-18, 2:38 PM PST; last called out as serving on 2026-11-22).
+
+Released 2026-11-30, not on prod:
+
+- **[v3.165.3](https://github.com/noetl/server/releases/tag/v3.165.3)** ([#597](https://github.com/noetl/server/pull/597)): empty `NOETL_*` values are treated as unset for that field only, so a blank var no longer makes config parsing fail and fall back to all defaults. A value that is present but malformed is a fatal startup error that names the variable (ERROR, then exit), not a WARN plus `AppConfig::default()`. This is the fix for the 2026-11-16 outage triggered by `NOETL_EVENT_PUBLISH_BATCH=''`. [#606](https://github.com/noetl/server/pull/606) (`test:`, catalog/list kind spellings) is in this range and does not cut a version.
+- **v3.165.4** ([#607](https://github.com/noetl/server/pull/607), fixes [#546](https://github.com/noetl/server/issues/546)): auth `user_id` is decoded and bound as `i64`. Queries use `user_id::bigint`, so both INT4 (prod) and INT8 / BIGSERIAL (e2e) columns work. The matching gateway change is [gateway#70](https://github.com/noetl/gateway/pull/70) / [v3.22.2](https://github.com/noetl/gateway/releases/tag/v3.22.2).
 
 Mid-November additions, documented from `src/config/app.rs` and `src/main.rs`:
 

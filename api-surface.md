@@ -1,10 +1,10 @@
 # API surface
 
-HTTP routes mounted by `noetl-control-plane` on `main` as of [`acc956a`](https://github.com/noetl/server/commit/acc956a8c8fffc47cbed2d4c46fb6882ba8f41b9) (2026-11-29), taken from `src/main.rs` (and `src/handlers/dsl.rs` for the DSL routes). Default bind is `${NOETL_HOST}:${NOETL_PORT}` = `0.0.0.0:8082`.
+HTTP routes mounted by `noetl-control-plane` on `main` as of [`acc956a`](https://github.com/noetl/server/commit/acc956a8c8fffc47cbed2d4c46fb6882ba8f41b9) (2026-11-29), taken from `src/main.rs` (and `src/handlers/dsl.rs` for the DSL routes). Default bind is `${NOETL_HOST}:${NOETL_PORT}` = `0.0.0.0:8082`. Later commits through [v3.165.4](https://github.com/noetl/server/releases/tag/v3.165.4) did not add routes.
 
 This is a route map, not a full request/response schema. Ingest shapes are on [Event envelope](event-envelope). How a run advances is on [Event-sourced execution](event-sourced-execution). Flags and ports are on [deployment-specification](deployment-specification).
 
-Current GitHub release: [v3.165.2](https://github.com/noetl/server/releases/tag/v3.165.2).
+Current GitHub release: [v3.165.4](https://github.com/noetl/server/releases/tag/v3.165.4) (2026-11-30, **not deployed**). Prod is still [v3.165.2](https://github.com/noetl/server/releases/tag/v3.165.2).
 
 ## Body limits
 
@@ -47,7 +47,9 @@ Current GitHub release: [v3.165.2](https://github.com/noetl/server/releases/tag/
 
 `GET /api/catalog/{*tail}` is the UI schema handler (`handlers::catalog::ui_schema`); the path accepts slash-bearing catalog paths.
 
-`POST /api/catalog/list` filters `resource_type` case-insensitively: `LOWER(kind) = $1` with the bound value lowercased (`src/db/queries/catalog.rs`, [#496](https://github.com/noetl/server/pull/496)).
+`POST /api/catalog/list` filters `resource_type` case-insensitively: `LOWER(kind) = $1` with the bound value lowercased (`src/db/queries/catalog.rs`, [#496](https://github.com/noetl/server/pull/496)). [#606](https://github.com/noetl/server/pull/606) adds tests that the list returns both stored spellings of a kind.
+
+Auth `user_id` as of [v3.165.4](https://github.com/noetl/server/releases/tag/v3.165.4) ([#607](https://github.com/noetl/server/pull/607), fixes [#546](https://github.com/noetl/server/issues/546)) is an `i64`. `SELECT` / `RETURNING` uses `user_id::bigint`, so the same queries work on INT4 (prod) and INT8 / BIGSERIAL (e2e). The JSON field may be larger than `i32::MAX`.
 
 ## Execution, events, commands
 

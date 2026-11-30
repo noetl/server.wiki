@@ -383,7 +383,7 @@ Documented from `src/config/app.rs` defaults on `main` (`acc956a`). Envy maps ea
 
 `POST /api/events/seq` (v3.165.0) accepts exactly one tool's `call.done` followed by its `command.completed`. Details: [Event-sourced execution](event-sourced-execution).
 
-⚠ Empty `NOETL_*` values are still treated as present by the current parser on `main`. [#597](https://github.com/noetl/server/pull/597) (open, not merged) would treat empty vars as unset and make config parse errors fatal — that is the fix for the 2026-11-16 outage triggered by an empty `NOETL_EVENT_PUBLISH_BATCH`.
+Since [v3.165.3](https://github.com/noetl/server/releases/tag/v3.165.3) ([#597](https://github.com/noetl/server/pull/597), merged 2026-11-30): empty `NOETL_*` values are treated as unset (that field only; other vars still apply). A value that is present but malformed is a fatal startup error that names the variable — there is no fallback to `AppConfig::default()`. That fallback was the 2026-11-16 outage: `NOETL_EVENT_PUBLISH_BATCH=''` failed to parse as a bool and the process started with every field at its default, including an unset command bus. **Not deployed;** prod is still v3.165.2. `DatabaseConfig::from_env` still has its own defaults fallback.
 
 ## Release images (after #605)
 
