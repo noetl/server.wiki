@@ -47,8 +47,8 @@ provide; the manifests are the implementation.
 | Repo | [noetl/server](https://github.com/noetl/server) |
 | Binary | `noetl-control-plane` |
 | Container image | `noetl-server` (built from the repo's Dockerfile) |
-| Image versioning | crates.io version pinned in [`Cargo.toml`](https://github.com/noetl/server/blob/main/Cargo.toml); semver releases tagged `vX.Y.Z` |
-| Current version | see [`Cargo.toml`](https://github.com/noetl/server/blob/main/Cargo.toml) `package.version` |
+| Image versioning | Semver GitHub releases tagged `vX.Y.Z`; images at `ghcr.io/noetl/server:<ver>` (see [Release images](#release-images-after-605)). `Cargo.toml` `package.version` is not kept in lock-step with those tags. |
+| Current version | **[v3.165.2](https://github.com/noetl/server/releases/tag/v3.165.2)** (GitHub release, 2026-11-18, 2:38 PM PST). `Cargo.toml` `package.version` on `main` is still `3.112.3` and is not what semantic-release tags. |
 | Language / runtime | Rust 1.91+; Tokio multi-threaded |
 | Process model | Single binary, single process per pod |
 
@@ -78,13 +78,20 @@ What the binary expects from its environment to start cleanly:
 
 | Port | Protocol | Purpose | Bind |
 | :-: | :-- | :-- | :-- |
-| `8082` | HTTP | Main API surface — `/api/events`, `/api/commands/*`, `/api/executions/*`, `/api/catalog/*`, `/api/credentials/*`, `/api/keychain/*`, `/api/worker/pool/*`, `/api/runtime/*` (incl. `/api/runtime/shard-info` for the Phase F R3b drift-guard), `/api/vars/*`, `/api/result/*` (PUT `/{eid}` + GET `/resolve?ref=…`; durable result-store landed v2.58.0 via [noetl/ai-meta#70](https://github.com/noetl/ai-meta/issues/70)), `/api/internal/*` | `${NOETL_HOST}:${NOETL_PORT}` (default `0.0.0.0:8082`) |
+| `8082` | HTTP | Main API surface — `/api/events`, `/api/events/seq` (v3.165.0), `/api/commands/*`, `/api/executions/*`, `/api/catalog/*`, `/api/credentials/*`, `/api/keychain/*`, `/api/worker/pool/*`, `/api/runtime/*` (incl. `/api/runtime/shard-info` for the Phase F R3b drift-guard), `/api/vars/*`, `/api/result/*` (PUT `/{eid}` + GET `/resolve?ref=…`; durable result-store landed v2.58.0 via [noetl/ai-meta#70](https://github.com/noetl/ai-meta/issues/70)), `/api/internal/*`. Full map: [API surface](api-surface). | `${NOETL_HOST}:${NOETL_PORT}` (default `0.0.0.0:8082`) |
 | `8082/metrics` | HTTP | Prometheus scrape endpoint.  Gated by `NOETL_DISABLE_METRICS` | same |
 | `8082/healthz` | HTTP | Liveness probe (returns 200 once Axum is serving) | same |
 | `8082/readyz` | HTTP | Readiness probe (200 only when Postgres is reachable) | same |
 
 The metrics + health endpoints share the same port as the API
 intentionally so the LB only routes one port per replica.
+
+### Request body limits
+
+- **Execution routes** (`/api/execute`, `/api/execute/batch`, `/api/events`, `/api/events/seq`, `/api/events/batch`, `/api/commands/*`, and `POST /api/executions/{id}/advance` when mounted): **64 MB** (`EXECUTION_ROUTES_BODY_LIMIT_BYTES = 64 * 1024 * 1024` in `src/handlers/events.rs`), layered in `src/main.rs`. Shipped in [v3.165.2](https://github.com/noetl/server/releases/tag/v3.165.2) via [#594](https://github.com/noetl/server/pull/594) (adiona/frontend#122). Axum's default is 2 MB; a parked `__orchestrate__` drive result over that cap returned 413 and left executions RUNNING.
+- **Result-store and object-store routes** already used the same 64 MB cap.
+
+See [Event-sourced execution](event-sourced-execution) and [API surface](api-surface).
 
 ### Dependencies (outbound)
 
@@ -355,6 +362,41 @@ The envy prefix convention varies by config section:
 | `NOETL_EHDB_CROSSSTORE_PARITY_LOOKBACK_SECS` | `3600` | no | How far back the candidate scan looks.  Bounded on purpose: the tier's default backend is a pod-local log reset on restart, so an execution older than the current pod's lifetime would compare as wholly missing through no fault of the platform. |
 
 | `NOETL_EHDB_CROSSSTORE_PARITY_LAG_TOLERANCE_SECS` | `0` | no | **The comparator's lag tolerance window** ([noetl/ai-meta#155](https://github.com/noetl/ai-meta/issues/155)).  Mirror-expected events younger than this are treated as *in flight* rather than as missing.  `0` (the default) is no tolerance, which is the pre-#155 comparator byte-for-byte.  **Required whenever `NOETL_EHDB_EVENTLOG_MIRROR_ASYNC` is `true`, and meaningless otherwise.**  With the mirror inline an event is in the tier before `emit_events` returns, so an immediate comparison is sound; with it queued, an execution sampled mid-flight has a tier copy that is legitimately behind — and this comparator is what demotes a `primary`-serving tier, so without a window it demotes healthy tiers on their own liveness.  The cut is a **prefix** taken at the first event newer than the window and excludes it from **both** sides, so a fast mirror is not scored as holding extra records.  A *latency* concession, never a coverage one: a genuinely lost event is invisible for the window and then reports `missing_event` forever.  Set it just above the observed `noetl_ehdb_eventlog_mirror_lag_seconds` p99 and no higher — a wider window is a longer blind spot.  An execution wholly inside the window scores the parity outcome `pending_mirror`, never `match`.  Published as `noetl_ehdb_crossstore_parity_lag_tolerance_seconds` so the ops alert reads the configured value instead of a copy of it.  Metrics: `noetl_ehdb_crossstore_pending_total{tier}`, parity outcome `pending_mirror`, and the two sampler controls `lag_within_window` / `lag_beyond_window`. |
+
+### Mid-November 2026 flags (v3.163–v3.165)
+
+Documented from `src/config/app.rs` defaults on `main` (`acc956a`). Envy maps each field from the `NOETL_*` name below. None of these were on this page before this update.
+
+| Variable | Default | Required | Why |
+| :-- | :-- | :-: | :-- |
+| `NOETL_SERVER_ADVANCE_API` | `false` | no | Worker-local drive (noetl/ai-meta#558). When true, mounts `POST /api/executions/{id}/advance` (`begin` / `apply` / `abort`) and honours the `x-noetl-local-drive` header on `command.completed`. With the flag off the route is not mounted (404) and the header is ignored. Requires `NOETL_STATE_BUILDER=offserver` plus publish-only ingest for `begin` to succeed; otherwise `begin` falls back. **Revert:** `false`. |
+| `NOETL_LOCAL_DRIVE_TAIL_CAP` | `256` | no | Event-tail ring depth handed to the driving worker on `begin`. Only read when `NOETL_SERVER_ADVANCE_API` is on. |
+| `NOETL_LOCAL_DRIVE_CLAIM_TTL_MS` | `5000` | no | How long a local-drive mark suppresses the normal trigger before `begin` arrives. After it lapses, the next trigger or the 8 s reconcile poller drives normally. |
+| `NOETL_LOCAL_DRIVE_SWEEP` | `true` | no | Re-drive abandoned local-drive claims promptly (noetl/ai-meta#561) instead of waiting for the 8 s poller. **Inert unless `NOETL_SERVER_ADVANCE_API` is on.** |
+| `NOETL_LOCAL_DRIVE_DRIVE_DEADLINE_MS` | `5000` | no | How long a `begin`-taken (Driving) local drive may run before the sweeper treats it as abandoned and drives normally. A late `apply` is refused (`not_driving`) so a step is not issued twice. |
+| `NOETL_INGEST_CATALOG_FROM_DESCRIPTOR` | `false` | no | Serve the per-event `catalog_id` from the warm execute-time descriptor under the default `event_scan` read path (noetl/ai-meta#561 slice 2). A cold descriptor falls through to the scan. |
+| `NOETL_PLAYBOOK_PARSE_CACHE` | `false` | no | Reuse the parsed playbook (keyed by immutable `catalog_id`) on the orchestration dispatch and apply paths. Off, every drive re-reads `noetl.catalog.content` and re-parses the YAML. |
+| `NOETL_POOL_ROUTES` | *(empty)* | no | Path-prefix → command-pool routes (noetl/ai-meta#562). Comma-separated `prefix=pool` pairs, e.g. `api_integration/auth0/=auth`. An execution whose catalog path starts with a prefix (and that carries no explicit `execution_pool`) is routed to `noetl.commands.<pool>.<eid>` for its whole life. `system/` paths are never rerouted. Empty = today's routing. |
+| `NOETL_EVENT_PUBLISH_BATCH` | `false` | no | Publish a multi-row event batch onto the EHDB events feed as one pipelined burst instead of one acknowledged round-trip per row (noetl/ai-meta#561). The writer already group-commits whatever is queued on a connection; a failure falls back to the per-row retry loop from the first unacknowledged row. |
+| `NOETL_EXECUTION_WAIT` | `false` | no | When true, mounts `GET /api/executions/{id}/wait?timeout=s`, a long poll woken when a terminal row is written (noetl/ai-meta#559). With the flag off the route is not mounted and the tool keeps polling. **Revert:** `false`. |
+| `NOETL_PLAYBOOK_AWAIT_PARK` | `false` | no | When true, `/api/execute` accepts an `await_park` request, records it in `noetl.execution_await_park`, and the server resumes the parent step when the child is terminal (noetl/ai-meta#559 2b). Drain open parks before reverting. |
+
+`POST /api/events/seq` (v3.165.0) accepts exactly one tool's `call.done` followed by its `command.completed`. Details: [Event-sourced execution](event-sourced-execution).
+
+⚠ Empty `NOETL_*` values are still treated as present by the current parser on `main`. [#597](https://github.com/noetl/server/pull/597) (open, not merged) would treat empty vars as unset and make config parse errors fatal — that is the fix for the 2026-11-16 outage triggered by an empty `NOETL_EVENT_PUBLISH_BATCH`.
+
+## Release images (after #605)
+
+As of [#605](https://github.com/noetl/server/pull/605) (merged to `main` 2026-11-29, 8:47 AM PST; not itself a new version tag):
+
+1. **`release.yml`** builds and pushes the **linux/amd64** image as `ghcr.io/noetl/server:<ver>-amd64`. The `linux/arm64` GitHub Actions build is **skipped** unless the repo variable `ARM_BUILDS_ON_GITHUB=true` (rollback switch).
+2. When arm64 is missing, `publish-manifest` still publishes `ghcr.io/noetl/server:<ver>` from the amd64 image (this is also what is copied to Artifact Registry; prod is amd64) and **does not move `:latest`**.
+3. The **linux/arm64** image is built on the Mac Studio by `noetl/ops` `scripts/local-build/noetl-publish-mac.sh --repo server --version X.Y.Z --push`: stamps the version like `release.yml`, `podman build --platform linux/arm64`, pushes `<ver>-arm64`, then dispatches the assemble workflow.
+4. **`assemble-multiarch-manifest.yml`** (`workflow_dispatch`, metadata only, no image build, about a minute) joins `<ver>-amd64` and `<ver>-arm64` into the multi-arch list `ghcr.io/noetl/server:<ver>`. Input `move_latest` defaults to true and is what moves `:latest`.
+
+⚠ Until the Mac script has run for a given release, `ghcr.io/noetl/server:<ver>` is amd64-only and `:latest` stays on the previous release. Local kind on the Mac pulls `:latest` / version tags from GHCR, so the script has to run after each release that should be usable there. `--push` needs a GHCR credential with `write:packages` for the `noetl/server` package.
+
+Workflow: [`.github/workflows/assemble-multiarch-manifest.yml`](https://github.com/noetl/server/blob/main/.github/workflows/assemble-multiarch-manifest.yml).
 
 ### Async event-log mirror (noetl/ai-meta#155)
 
@@ -1709,6 +1751,10 @@ Only after kind passes does the change roll forward to
 Cloud Build + GKE.
 
 ## See also
+
+- [Event-sourced execution](event-sourced-execution)
+- [API surface](api-surface)
+
 
 - [sharding-design](sharding-design) — Phase F design that
   introduced `NOETL_SERVER_MACHINE_ID`.

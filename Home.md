@@ -13,25 +13,37 @@
 > the separate `noetl-tools` crate and was untouched by this removal. EHDB is
 > internal transient infrastructure and is never exposed as a user store.
 
+## Current release
+
+**[v3.165.2](https://github.com/noetl/server/releases/tag/v3.165.2)** (published 2026-11-18, 2:38 PM PST). Image: `ghcr.io/noetl/server:3.165.2`. `main` as of 2026-11-29 is 9 commits ahead of that tag (#602–#605: tests, rustfmt, and CI). Those commits do not cut a new version.
+
+Mid-November additions, documented from `src/config/app.rs` and `src/main.rs`:
+
+- `NOETL_POOL_ROUTES`, `NOETL_EVENT_PUBLISH_BATCH`
+- local-drive sweeper (`NOETL_LOCAL_DRIVE_SWEEP` and related flags; active only with `NOETL_SERVER_ADVANCE_API`)
+- `POST /api/events/seq` (v3.165.0)
+- 64 MB body cap on the execution routes (v3.165.2, #594)
+
+See [Event-sourced execution](event-sourced-execution), [API surface](api-surface), and [deployment-specification](deployment-specification) (including the post-#605 release-image flow: amd64 from GitHub Actions, arm64 on the Mac Studio, `assemble-multiarch-manifest`, `:latest` only after the manifest).
 
 The async Rust **control plane** for distributed NoETL orchestration.  Axum + sqlx + PostgreSQL + the EHDB bus.
 
 ## What this crate is
 
-The Rust port of the NoETL control plane (the Python implementation lives in [noetl/noetl][noetl] under `noetl/server/`).  Both implement the same external contract — same HTTP routes, same event-log table layout, same NATS subjects — so a deployment can flip between them.
+The Rust port of the NoETL control plane (the Python implementation lives in [noetl/noetl][noetl] under `noetl/server/`).  Both implement the same external contract — same HTTP routes, same event-log table layout — so a deployment can flip between them. Command and event transport on this binary is the EHDB bus, not NATS.
 
 `noetl-server` is responsible for:
 
 - **Workflow orchestration** — execute playbooks; derive workflow state by replaying events.
 - **Catalog management** — register + retrieve playbooks, tools, resources.
 - **Credential management** — encrypted credential storage at rest; decryption on resolve.
-- **Event processing** — ingest worker events; emit command notifications to NATS.
+- **Event processing** — ingest worker events; emit command notifications on the EHDB bus.
 - **Execution management** — track + manage playbook executions.
 
 Its primary consumers:
 
-- The [Rust noetl-worker][worker] pulls commands via NATS, fetches command details via the server's HTTP API, and emits events back to the server.
-- The [Python orchestrator][noetl] (when running side-by-side during migration) operates on the same event log + NATS subjects.
+- The [Rust noetl-worker][worker] is notified of commands via the EHDB bus, fetches command details via the server's HTTP API, and emits events back to the server.
+- The [Python orchestrator][noetl] (when running side-by-side during migration) operates on the same event log.
 - [noetl/gateway][gateway] forwards external requests to this server's HTTP API.
 
 ## Architecture
@@ -48,7 +60,7 @@ worker / CLI                  noetl-server                 PostgreSQL
     │                              │                            │
     │                              ├── INSERT noetl.command ────►
     │                              │                            │
-NATS JetStream ◄──────────────────┘                            │
+EHDB command bus ◄────────────────┘                            │
     │                                                            │
     └── notification ──────────────► worker claims               │
                                           │                      │
@@ -59,10 +71,10 @@ NATS JetStream ◄──────────────────┘     
 
 | Module | Purpose |
 |---|---|
-| [`config`][src-config] | Environment + DB + NATS configuration. |
+| [`config`][src-config] | Environment + DB configuration. |
 | [`db`][src-db] | sqlx pool + models (`noetl.event` + `noetl.command` + `noetl.execution` tables). |
 | [`error`][src-error] | Custom error enum with Axum `IntoResponse` integration. |
-| [`handlers::events`][src-events] | `POST /api/events` — ingests worker events; appends to event log; emits notifications via NATS. |
+| [`handlers::events`][src-events] | `POST /api/events` (and `/api/events/seq`) — ingests worker events; appends to event log; emits notifications on the EHDB bus. |
 | [`handlers::commands`][src-commands] | `GET /api/commands/<id>` — returns full command details to a claiming worker. |
 | [`handlers::catalog`][src-catalog] | Playbook / tool / resource catalog routes. |
 | [`handlers::credentials`][src-creds] | Encrypted credential CRUD; integrates with [`crypto`][src-crypto]. |
